@@ -41,7 +41,11 @@ struct ModeConfigFormView: View {
     }
 
     private var aiProviderOptions: [AIProvider] {
-        warmupSnapshot.connectedAIProviders
+        let connected = warmupSnapshot.connectedAIProviders
+        // Kept when nothing is downloaded, so opening the mode shows and preserves its choice.
+        let keepsLocalCleanup =
+            draft.selectedAIProvider == AIProvider.voiceInkRefine.rawValue && !connected.contains(.voiceInkRefine)
+        return keepsLocalCleanup ? connected + [.voiceInkRefine] : connected
     }
 
     private var configuredSelectedAIProvider: AIProvider? {
@@ -427,21 +431,22 @@ struct ModeConfigFormView: View {
                 draft.selectedAIModel = nil
             }
         } else if provider == .voiceInkRefine {
-            let models = VoiceInkRefineService.availableModelNames
+            let selected = VoiceInkRefineService.resolvedModelName(draft.selectedAIModel)
+            let models = VoiceInkRefineService.modelNames(selected: selected)
             Group {
                 if models.count > 1 {
                     SettingsPicker(
                         "AI Model",
                         selection: Binding(
-                            get: { VoiceInkRefineService.resolvedModelName(draft.selectedAIModel) },
+                            get: { selected },
                             set: { draft.selectedAIModel = $0 }
                         ),
                         options: models,
-                        title: { $0 }
+                        title: { VoiceInkRefineService.pickerTitle(for: $0) }
                     )
                 } else {
                     LabeledContent("AI Model") {
-                        Text(verbatim: VoiceInkRefineService.resolvedModelName(draft.selectedAIModel))
+                        Text(verbatim: VoiceInkRefineService.pickerTitle(for: selected))
                             .foregroundColor(AppTheme.Text.secondary)
                     }
                 }

@@ -1,3 +1,4 @@
+import SwiftData
 import XCTest
 @testable import VoiceInk
 
@@ -60,9 +61,80 @@ final class VoiceInkRefineModelTests: XCTestCase {
         }
     }
 
-    func testDefaultIsFirstDownloadedOrSuper() {
-        let firstDownloaded = VoiceInkRefineService.all.first { $0.isAvailableInModes }
-        XCTAssertEqual(VoiceInkRefineService.defaultModelName, firstDownloaded?.modelName ?? "Super Cleanup 2B")
+    /// Services over a temporary folder where only `downloaded` exist, as empty files of the right size.
+    private func services(downloaded: [VoiceInkRefineModel]) throws -> [VoiceInkRefineService] {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        for model in downloaded {
+            let folder = root.appendingPathComponent(model.folderName)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for file in model.files {
+                let url = folder.appendingPathComponent(file.path)
+                XCTAssertTrue(FileManager.default.createFile(atPath: url.path, contents: nil))
+                let handle = try FileHandle(forWritingTo: url)
+                try handle.truncate(atOffset: UInt64(file.size))
+                try handle.close()
+            }
+        }
+        return VoiceInkRefineModel.allCases.map { VoiceInkRefineService(model: $0, modelsDirectory: root) }
+    }
+
+    func testMissingModelStaysSelectedAndFailsByName() async throws {
+        for downloaded: [VoiceInkRefineModel] in [[], [.s1Mini]] {
+            let services = try services(downloaded: downloaded)
+            let name = VoiceInkRefineService.resolvedModelName("Rillo Cleanup 2B", among: services)
+            XCTAssertEqual(name, "Rillo Cleanup 2B")
+            XCTAssertEqual(
+                VoiceInkRefineService.modelNames(selected: name, among: services),
+                [name] + downloaded.map(\.rawValue))
+            XCTAssertEqual(
+                VoiceInkRefineService.pickerTitle(for: name, among: services), "Rillo Cleanup 2B (not downloaded)")
+            do {
+                _ = try await services[1].enhance(transcript: "um hello", vocabulary: none)
+                XCTFail("A missing model must not run")
+            } catch {
+                XCTAssertEqual(error.localizedDescription, "Rillo Cleanup 2B is not downloaded.")
+            }
+        }
+    }
+
+    func testDefaultOnlyAppliesToAnEmptyOrUnknownName() throws {
+        let some = try services(downloaded: [.spokenlyCleanup, .s1Mini])
+        let empty = try services(downloaded: [])
+        for name in [nil, "", "VoiceInk Refine Mini"] {
+            XCTAssertEqual(VoiceInkRefineService.resolvedModelName(name, among: some), "Spokenly Cleanup 1")
+            XCTAssertEqual(VoiceInkRefineService.resolvedModelName(name, among: empty), "Super Cleanup 2B")
+        }
+    }
+
+    @MainActor
+    func testRepairKeepsNamedModelsAndSavesDefaultForUnknownOnes() throws {
+        let manager = ModeManager.shared
+        let original = manager.configurations
+        defer { manager.replaceConfigurations(original) }
+        let names: [String?] = VoiceInkRefineModel.allCases.map(\.rawValue) + ["VoiceInk Refine Mini", nil]
+        manager.replaceConfigurations(
+            names.map {
+                ModeConfig(
+                    name: $0 ?? "none", isAIEnhancementEnabled: true,
+                    selectedAIProvider: AIProvider.voiceInkRefine.rawValue, selectedAIModel: $0)
+            })
+        let container = try ModelContainer(
+            for: VocabularyWord.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let aiService = AIService()
+        let enhancement = AIEnhancementService(aiService: aiService, modelContext: ModelContext(container))
+
+        let fallback = VoiceInkRefineService.defaultModelName
+        XCTAssertEqual(
+            manager.configurations.map(\.selectedAIModel),
+            VoiceInkRefineModel.allCases.map(\.rawValue) + [fallback, fallback])
+        for mode in manager.configurations {
+            let configuration = ModeRuntimeResolver.currentEnhancementConfiguration(
+                mode: mode, enhancementService: enhancement, aiService: aiService)
+            XCTAssertEqual(configuration.provider, .voiceInkRefine)
+            XCTAssertEqual(configuration.modelName, mode.selectedAIModel)
+            XCTAssertTrue(enhancement.isConfigured(for: configuration))
+        }
     }
 
     func testProviderShowsLocalCleanupButStoresTheOldValue() {

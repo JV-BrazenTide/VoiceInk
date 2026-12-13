@@ -75,7 +75,8 @@ class AIEnhancementService: ObservableObject {
         guard let provider = configuration.provider else { return false }
 
         if provider == .voiceInkRefine {
-            return VoiceInkRefineService.service(named: configuration.modelName)?.isAvailableInModes ?? false
+            // A missing download must reach enhance() and fail there, not be skipped without a message.
+            return VoiceInkRefineService.service(named: configuration.modelName) != nil
         }
 
         guard configuration.prompt != nil else { return false }

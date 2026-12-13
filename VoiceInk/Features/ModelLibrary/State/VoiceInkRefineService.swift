@@ -56,21 +56,24 @@ final class VoiceInkRefineService: ObservableObject {
         all.contains { $0.isAvailableInModes }
     }
 
-    static var availableModelNames: [String] {
-        all.filter(\.isAvailableInModes).map(\.modelName)
+    /// What a mode's model picker lists: the downloaded models plus the mode's own choice.
+    static func modelNames(selected: String, among services: [VoiceInkRefineService] = all) -> [String] {
+        services.filter { $0.isAvailableInModes || $0.modelName == selected }.map(\.modelName)
+    }
+
+    static func pickerTitle(for name: String, among services: [VoiceInkRefineService] = all) -> String {
+        services.contains { $0.modelName == name && !$0.isDownloaded }
+            ? String(format: String(localized: "%@ (not downloaded)"), name) : name
     }
 
     /// The first downloaded model in catalog order, or Super when none is downloaded.
-    static var defaultModelName: String {
-        (all.first { $0.isAvailableInModes } ?? superCleanup).modelName
-    }
+    static var defaultModelName: String { resolvedModelName(nil) }
 
-    /// The requested model when it is ready to use, otherwise the default.
-    static func resolvedModelName(_ requested: String?) -> String {
-        if let service = service(named: requested), service.isAvailableInModes {
-            return service.modelName
-        }
-        return defaultModelName
+    /// The requested model, downloaded or not, so a missing one fails by name instead of being swapped.
+    /// Only an empty or unknown name gets the default.
+    static func resolvedModelName(_ requested: String?, among services: [VoiceInkRefineService] = all) -> String {
+        let service = services.first { $0.modelName == requested } ?? services.first { $0.isAvailableInModes }
+        return (service ?? superCleanup).modelName
     }
 
     // One inference process serves every model; it reloads when the model folder changes.
@@ -124,8 +127,9 @@ final class VoiceInkRefineService: ObservableObject {
     private let modelRootDirectory: URL
     private var downloadTask: Task<Void, Never>?
 
-    private init(
+    init(
         model: VoiceInkRefineModel,
+        modelsDirectory: URL = AppDirectories.downloads,
         architectureIsAppleSilicon: Bool = SystemArchitecture.isAppleSilicon,
         physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
     ) {
@@ -140,7 +144,7 @@ final class VoiceInkRefineService: ObservableObject {
             availability = .available
         }
 
-        modelRootDirectory = AppDirectories.downloads
+        modelRootDirectory = modelsDirectory
             .appendingPathComponent(model.folderName)
 
         refreshDownloadedState()
@@ -187,7 +191,10 @@ final class VoiceInkRefineService: ObservableObject {
         guard availability == .available else {
             throw VoiceInkRefineError.unavailable(model)
         }
-        guard isDownloaded, let snapshotURL else {
+        // isDownloaded is read at launch; the weights can be deleted in Finder after that.
+        guard isDownloaded, let snapshotURL,
+            FileManager.default.fileExists(atPath: snapshotURL.appendingPathComponent("model.safetensors").path)
+        else {
             throw VoiceInkRefineError.modelNotDownloaded(model)
         }
 

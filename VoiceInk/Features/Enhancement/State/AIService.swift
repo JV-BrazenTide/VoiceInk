@@ -284,7 +284,7 @@ class AIService: ObservableObject {
 
     var currentModel: String {
         if selectedProvider == .voiceInkRefine {
-            return VoiceInkRefineService.resolvedModelName(selectedModels[.voiceInkRefine])
+            return VoiceInkRefineService.defaultModelName
         }
 
         if let selectedModel = selectedModels[selectedProvider],
@@ -299,7 +299,7 @@ class AIService: ObservableObject {
 
     func selectedModel(for provider: AIProvider) -> String {
         if provider == .voiceInkRefine {
-            return VoiceInkRefineService.resolvedModelName(selectedModels[.voiceInkRefine])
+            return VoiceInkRefineService.defaultModelName
         }
 
         if let selectedModel = selectedModels[provider], !selectedModel.isEmpty {

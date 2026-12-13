@@ -207,6 +207,8 @@ enum ModeRuntimeResolver {
             guard let provider = AIProvider(rawValue: providerName) else {
                 return nil
             }
+            // Kept when nothing is downloaded, so the mode reports its missing model.
+            if provider == .voiceInkRefine { return provider }
             return aiService.connectedProviders.contains(provider) ? provider : nil
         }
 
