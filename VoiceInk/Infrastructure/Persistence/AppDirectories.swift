@@ -7,12 +7,12 @@ enum AppDirectories {
             "Library/Application Support", isDirectory: true)
 
     // Model downloads, shared by every build.
-    static let downloads = applicationSupport.appendingPathComponent("com.prakashjoshipax.VoiceInk", isDirectory: true)
+    static let downloads = applicationSupport.appendingPathComponent("com.jvbrazentide.VoiceInkLocal", isDirectory: true)
 
     // Separate in Debug so dev schema changes never reach release data.
     static let data: URL = {
         #if DEBUG
-            return applicationSupport.appendingPathComponent("com.prakashjoshipax.VoiceInk.dev", isDirectory: true)
+            return applicationSupport.appendingPathComponent("com.jvbrazentide.VoiceInkLocal.dev", isDirectory: true)
         #else
             return downloads
         #endif

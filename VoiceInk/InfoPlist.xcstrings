@@ -8,31 +8,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "VoiceInk"
+            "value" : "VoiceInk Local"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "VoiceInk"
+            "value" : "VoiceInk Local"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "VoiceInk"
+            "value" : "VoiceInk Local"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "VoiceInk"
+            "value" : "VoiceInk Local"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "VoiceInk"
+            "value" : "VoiceInk Local"
           }
         }
       }
@@ -44,31 +44,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "VoiceInk"
+            "value" : "VoiceInk Local"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "VoiceInk"
+            "value" : "VoiceInk Local"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "VoiceInk"
+            "value" : "VoiceInk Local"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "VoiceInk"
+            "value" : "VoiceInk Local"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "VoiceInk"
+            "value" : "VoiceInk Local"
           }
         }
       }

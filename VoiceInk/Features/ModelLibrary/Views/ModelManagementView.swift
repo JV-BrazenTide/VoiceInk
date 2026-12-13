@@ -9,9 +9,11 @@ struct ModelManagementView: View {
     @EnvironmentObject private var transcriptionModelManager: TranscriptionModelManager
     @EnvironmentObject private var navigation: MainWindowNavigation
     @ObservedObject private var transcribeCppModelManager = TranscribeCppModelManager.shared
-    // Observed so either Refine model's download progress redraws the catalog.
-    @ObservedObject private var refineMini = VoiceInkRefineService.mini
-    @ObservedObject private var refineV1 = VoiceInkRefineService.v1
+    // Observed so any Refine model's download progress redraws the catalog.
+    @ObservedObject private var refineSuper = VoiceInkRefineService.superCleanup
+    @ObservedObject private var refineRillo = VoiceInkRefineService.rilloCleanup
+    @ObservedObject private var refineSpokenly = VoiceInkRefineService.spokenlyCleanup
+    @ObservedObject private var refineS1Mini = VoiceInkRefineService.s1Mini
     @ObservedObject private var warmupCoordinator = WhisperModelWarmupCoordinator.shared
     @StateObject private var customModelManager = CustomCloudModelManager.shared
     @StateObject private var customAIProviderManager = CustomAIProviderManager.shared
@@ -477,9 +479,7 @@ struct ModelManagementView: View {
         return ModelCatalogRow(
             leading: .icon(.appIcon),
             title: model.displayName,
-            subtitle: model.isRecommended
-                ? String(localized: "VoiceInk · Turns raw dictation into clean text")
-                : String(localized: "VoiceInk · The first Refine model, replaced by Mini"),
+            subtitle: "\(model.publisher) · \(String(localized: "Turns raw dictation into clean text"))",
             isRecommended: model.isRecommended,
             size: LocalModelSpecs.refine(model).sizeText,
             isSelected: isSelected,

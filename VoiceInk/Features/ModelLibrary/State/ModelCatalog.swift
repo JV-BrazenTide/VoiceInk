@@ -547,7 +547,7 @@ struct ModelCatalogBuilder {
             if model is ImportedWhisperModel { parts.append(String(localized: "imported whisper custom")) }
             return parts.joined(separator: " ")
         case .refine(let model):
-            return [model.displayName, "VoiceInk", localTerms, enhancementTerms].joined(separator: " ")
+            return [model.displayName, model.publisher, localTerms, enhancementTerms].joined(separator: " ")
         case .ollama:
             return (["Ollama", String(localized: "local server"), enhancementTerms] + enhancementModels(.ollama))
                 .joined(separator: " ")

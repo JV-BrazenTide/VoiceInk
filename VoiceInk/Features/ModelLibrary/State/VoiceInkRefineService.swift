@@ -25,6 +25,10 @@ enum VoiceInkRefineError: LocalizedError {
 }
 
 final class VoiceInkRefineService: ObservableObject {
+    static let superCleanup = VoiceInkRefineService(model: .superCleanup)
+    static let rilloCleanup = VoiceInkRefineService(model: .rilloCleanup)
+    static let spokenlyCleanup = VoiceInkRefineService(model: .spokenlyCleanup)
+    static let s1Mini = VoiceInkRefineService(model: .s1Mini)
     static let mini = VoiceInkRefineService(model: .mini)
     static let v1 = VoiceInkRefineService(model: .v1)
 
@@ -35,13 +39,17 @@ final class VoiceInkRefineService: ObservableObject {
 
     static func service(for model: VoiceInkRefineModel) -> VoiceInkRefineService {
         switch model {
+        case .superCleanup: return superCleanup
+        case .rilloCleanup: return rilloCleanup
+        case .spokenlyCleanup: return spokenlyCleanup
+        case .s1Mini: return s1Mini
         case .mini: return mini
         case .v1: return v1
         }
     }
 
     static func service(named name: String?) -> VoiceInkRefineService? {
-        name.flatMap(VoiceInkRefineModel.init(rawValue:)).map(service(for:))
+        all.first { $0.modelName == name }
     }
 
     static var isAnyAvailableInModes: Bool {
@@ -52,9 +60,9 @@ final class VoiceInkRefineService: ObservableObject {
         all.filter(\.isAvailableInModes).map(\.modelName)
     }
 
-    /// The first downloaded model in catalog order, or Mini when none is downloaded.
+    /// The first downloaded model in catalog order, or Super when none is downloaded.
     static var defaultModelName: String {
-        (all.first { $0.isAvailableInModes } ?? mini).modelName
+        (all.first { $0.isAvailableInModes } ?? superCleanup).modelName
     }
 
     /// The requested model when it is ready to use, otherwise the default.
@@ -184,10 +192,10 @@ final class VoiceInkRefineService: ObservableObject {
         }
 
         return try await Self.inferenceClient.enhance(
-            transcript: transcript,
+            transcript: model.userMessage(transcript: transcript, vocabulary: vocabulary),
             modelDirectory: snapshotURL,
-            systemPrompt: [model.systemPrompt, vocabulary.enhancementSection]
-                .filter { !$0.isEmpty }.joined(separator: "\n\n")
+            systemPrompt: model.systemMessage(vocabulary: vocabulary),
+            temperature: model.temperature
         )
     }
 
