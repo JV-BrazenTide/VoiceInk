@@ -67,10 +67,10 @@ enum VoiceInkRefineModel: String, CaseIterable, Identifiable, Sendable {
     /// Peak memory measured while cleaning up a 220-word transcript on Apple silicon.
     var peakMemoryGB: Double {
         switch self {
-        case .superCleanup: return 1.3
-        case .rilloCleanup: return 1.8
-        case .spokenlyCleanup: return 1.5
-        case .s1Mini: return 0.8
+        case .superCleanup: return 1.6
+        case .rilloCleanup: return 1.9
+        case .spokenlyCleanup: return 1.8
+        case .s1Mini: return 0.9
         case .mini: return 0.8
         case .v1: return 1.5
         }

@@ -25,16 +25,6 @@ enum VoiceInkRefineInferenceError: LocalizedError {
     }
 }
 
-#if arch(arm64)
-    // Rillo declares Qwen3_5Tokenizer, which strict loading rejects though it is plain BPE.
-    private struct VoiceInkRefineTokenizerLoader: MLXLMCommon.TokenizerLoader {
-        func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
-            let upstream = try await AutoTokenizer.from(modelFolder: directory, strict: false)
-            return #adaptHuggingFaceTokenizer(upstream)
-        }
-    }
-#endif
-
 actor VoiceInkRefineInferenceEngine {
     #if arch(arm64)
         private struct PreparationIdentity: Equatable {
@@ -223,7 +213,7 @@ actor VoiceInkRefineInferenceEngine {
 
             let loadedContainer = try await loadModelContainer(
                 from: modelDirectory,
-                using: VoiceInkRefineTokenizerLoader()
+                using: #huggingFaceTokenizerLoader()
             )
             try Task.checkCancellation()
 
