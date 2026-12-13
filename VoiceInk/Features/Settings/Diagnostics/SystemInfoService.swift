@@ -218,7 +218,9 @@ final class SystemInfoService {
             return "Disabled"
         }
 
-        let configuration = [mode.selectedAIProvider, mode.selectedAIModel]
+        let configuration = [
+            mode.selectedAIProvider.map { AIProvider(rawValue: $0)?.displayName ?? $0 }, mode.selectedAIModel,
+        ]
             .compactMap { value -> String? in
                 guard let value, !value.isEmpty else { return nil }
                 return value

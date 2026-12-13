@@ -924,7 +924,7 @@ private struct JournalPromptPopover: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     if promptsUnavailable {
-                        Text("Custom prompts aren't available with VoiceInk Refine. Select another mode first.")
+                        Text("Custom prompts aren't available with Local Cleanup. Select another mode first.")
                             .font(.callout)
                             .foregroundStyle(AppTheme.Text.secondary)
                             .fixedSize(horizontal: false, vertical: true)

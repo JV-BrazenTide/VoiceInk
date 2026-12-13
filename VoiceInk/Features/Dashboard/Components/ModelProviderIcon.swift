@@ -153,7 +153,7 @@ private struct ModelProviderIdentity {
     private static func identity(for provider: AIProvider, modelName: String) -> ModelProviderIdentity {
         switch provider {
         case .voiceInkRefine:
-            return ModelProviderIdentity(providerName: provider.rawValue, mark: .appIcon)
+            return ModelProviderIdentity(providerName: provider.displayName, mark: .appIcon)
         case .custom:
             return initial(of: modelName, providerName: provider.rawValue)
         default:

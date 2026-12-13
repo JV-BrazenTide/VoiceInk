@@ -20,6 +20,11 @@ enum AIProvider: String, CaseIterable, Sendable {
     case localCLI = "Local CLI"
     case custom = "Custom"
 
+    /// For display only; rawValue is what modes, preferences and backups store.
+    var displayName: String {
+        self == .voiceInkRefine ? "Local Cleanup" : rawValue
+    }
+
     var baseURL: String {
         switch self {
         case .cerebras:

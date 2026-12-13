@@ -372,7 +372,7 @@ struct ModeConfigFormView: View {
                     }
                 } else {
                     SettingsPicker(
-                        "AI Provider", selection: providerBinding, options: providerOptions, title: { $0.rawValue })
+                        "AI Provider", selection: providerBinding, options: providerOptions, title: { $0.displayName })
                     .onChange(of: draft.selectedAIProvider) { _, newValue in
                         if let provider = newValue.flatMap({ AIProvider(rawValue: $0) }) {
                             switch provider {

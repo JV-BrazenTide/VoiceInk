@@ -64,4 +64,32 @@ final class VoiceInkRefineModelTests: XCTestCase {
         let firstDownloaded = VoiceInkRefineService.all.first { $0.isAvailableInModes }
         XCTAssertEqual(VoiceInkRefineService.defaultModelName, firstDownloaded?.modelName ?? "Super Cleanup 2B")
     }
+
+    func testProviderShowsLocalCleanupButStoresTheOldValue() {
+        XCTAssertEqual(AIProvider.voiceInkRefine.displayName, "Local Cleanup")
+        XCTAssertEqual(AIProvider.voiceInkRefine.rawValue, "VoiceInk Refine")
+        XCTAssertEqual(AIProvider.groq.displayName, "Groq")
+    }
+
+    @MainActor
+    func testTwoModesKeepDifferentModels() throws {
+        let manager = ModeManager.shared
+        let original = manager.configurations
+        defer { manager.replaceConfigurations(original) }
+        let modes = ["Super Cleanup 2B", "Rillo Cleanup 2B"].map {
+            ModeConfig(
+                name: $0, isAIEnhancementEnabled: true,
+                selectedAIProvider: AIProvider.voiceInkRefine.rawValue, selectedAIModel: $0)
+        }
+        manager.replaceConfigurations(modes)
+        let tabSelection = UserDefaults.standard.string(forKey: "VoiceInk RefineSelectedModel")
+
+        var draft = ModeConfigDraft(mode: .edit(modes[0]), modeManager: manager)
+        draft.selectedAIModel = "S1-mini"
+        manager.updateConfiguration(draft.makeConfig(mode: .edit(modes[0])))
+
+        XCTAssertEqual(manager.getConfiguration(with: modes[0].id)?.selectedAIModel, "S1-mini")
+        XCTAssertEqual(manager.getConfiguration(with: modes[1].id)?.selectedAIModel, "Rillo Cleanup 2B")
+        XCTAssertEqual(UserDefaults.standard.string(forKey: "VoiceInk RefineSelectedModel"), tabSelection)
+    }
 }
