@@ -284,7 +284,7 @@ class AIService: ObservableObject {
 
     var currentModel: String {
         if selectedProvider == .voiceInkRefine {
-            return VoiceInkRefineService.defaultModelName
+            return VoiceInkRefineService.resolvedModelName(selectedModels[.voiceInkRefine])
         }
 
         if let selectedModel = selectedModels[selectedProvider],
@@ -299,7 +299,7 @@ class AIService: ObservableObject {
 
     func selectedModel(for provider: AIProvider) -> String {
         if provider == .voiceInkRefine {
-            return VoiceInkRefineService.defaultModelName
+            return VoiceInkRefineService.resolvedModelName(selectedModels[.voiceInkRefine])
         }
 
         if let selectedModel = selectedModels[provider], !selectedModel.isEmpty {
@@ -507,7 +507,7 @@ class AIService: ObservableObject {
         }
 
         let resolvedModel =
-            provider == .voiceInkRefine && VoiceInkRefineService.service(named: resolvedInput) == nil
+            provider == .voiceInkRefine && VoiceInkRefineModel(rawValue: resolvedInput) == nil
             ? provider.defaultModel : resolvedInput
         selectedModels[provider] = resolvedModel
         let key = "\(provider.rawValue)SelectedModel"
@@ -713,8 +713,9 @@ class AIService: ObservableObject {
         vocabulary: RecordingVocabulary,
         modelName: String?
     ) async throws -> String {
-        let service = VoiceInkRefineService.service(named: VoiceInkRefineService.resolvedModelName(modelName))
-            ?? VoiceInkRefineService.superCleanup
+        guard let service = VoiceInkRefineService.service(named: modelName) else {
+            throw VoiceInkRefineError.removed
+        }
         return try await service.enhance(transcript: transcript, vocabulary: vocabulary)
     }
 

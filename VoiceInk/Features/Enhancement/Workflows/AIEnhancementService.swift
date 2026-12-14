@@ -75,8 +75,8 @@ class AIEnhancementService: ObservableObject {
         guard let provider = configuration.provider else { return false }
 
         if provider == .voiceInkRefine {
-            // A missing download must reach enhance() and fail there, not be skipped without a message.
-            return VoiceInkRefineService.service(named: configuration.modelName) != nil
+            // Must reach enhance() and fail there, not be skipped without a message.
+            return true
         }
 
         guard configuration.prompt != nil else { return false }
@@ -320,13 +320,6 @@ class AIEnhancementService: ObservableObject {
         var didUpdateModes = false
 
         for index in updatedConfigurations.indices {
-            if updatedConfigurations[index].selectedAIProvider == AIProvider.voiceInkRefine.rawValue,
-                VoiceInkRefineService.service(named: updatedConfigurations[index].selectedAIModel) == nil
-            {
-                updatedConfigurations[index].selectedAIModel = VoiceInkRefineService.defaultModelName
-                didUpdateModes = true
-            }
-
             let selectedPrompt = updatedConfigurations[index].selectedPrompt
             let hasInvalidPrompt = selectedPrompt.map { !availablePromptIds.contains($0) } ?? false
             let hasMissingPrompt = selectedPrompt == nil

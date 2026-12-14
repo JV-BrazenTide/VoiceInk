@@ -137,8 +137,7 @@ actor VoiceInkRefineXPCClient {
     func enhance(
         transcript: String,
         modelDirectory: URL,
-        systemPrompt: String,
-        temperature: Float
+        systemPrompt: String
     ) async throws -> String {
         try await acquireCancellableOperation()
         defer { releaseOperation() }
@@ -150,8 +149,7 @@ actor VoiceInkRefineXPCClient {
             requestID: UUID(),
             modelDirectoryPath: modelDirectory.path,
             systemPrompt: systemPrompt,
-            transcript: transcript,
-            temperature: temperature
+            transcript: transcript
         )
         let requestData = try JSONEncoder().encode(request)
         let activeConnection = connectionForRequest()

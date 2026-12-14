@@ -89,8 +89,7 @@ actor VoiceInkRefineInferenceEngine {
     func enhance(
         transcript: String,
         modelDirectory: URL,
-        systemPrompt: String,
-        temperature: Float
+        systemPrompt: String
     ) async throws -> String {
         #if arch(arm64)
             guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -113,8 +112,7 @@ actor VoiceInkRefineInferenceEngine {
             let session = makeSession(
                 using: modelContainer,
                 systemPrompt: systemPrompt,
-                maximumOutputTokens: maximumOutputTokens,
-                temperature: temperature
+                maximumOutputTokens: maximumOutputTokens
             )
 
             var output = ""
@@ -189,8 +187,7 @@ actor VoiceInkRefineInferenceEngine {
             let warmupSession = makeSession(
                 using: container,
                 systemPrompt: systemPrompt,
-                maximumOutputTokens: 1,
-                temperature: 0
+                maximumOutputTokens: 1
             )
             do {
                 _ = try await warmupSession.respond(to: "Speech")
@@ -224,16 +221,14 @@ actor VoiceInkRefineInferenceEngine {
         private func makeSession(
             using container: MLXLMCommon.ModelContainer,
             systemPrompt: String,
-            maximumOutputTokens: Int,
-            temperature: Float
+            maximumOutputTokens: Int
         ) -> ChatSession {
             ChatSession(
                 container,
-                // A template without a system role would render instructions into the prompt.
-                instructions: systemPrompt.isEmpty ? nil : systemPrompt,
+                instructions: systemPrompt,
                 generateParameters: GenerateParameters(
                     maxTokens: maximumOutputTokens,
-                    temperature: temperature
+                    temperature: 0.3
                 ),
                 additionalContext: ["enable_thinking": false]
             )

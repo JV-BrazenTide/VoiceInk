@@ -42,26 +42,6 @@ struct LocalModelDetailPanel: View {
     private var summary: String {
         switch subject {
         case .transcription(let model): return model.description
-        case .refine(.superCleanup):
-            return String(
-                localized:
-                    "Removes fillers and false starts, applies your spoken corrections, and fixes punctuation and numbers. Uses your dictionary to spell names."
-            )
-        case .refine(.rilloCleanup):
-            return String(
-                localized:
-                    "Removes fillers, applies your spoken corrections, writes numbers as digits, and formats spoken lists. Uses your dictionary to spell names."
-            )
-        case .refine(.spokenlyCleanup):
-            return String(
-                localized:
-                    "Removes fillers and repeats, applies your spoken corrections, and adds punctuation and digits. Works best in English. Does not use your dictionary."
-            )
-        case .refine(.s1Mini):
-            return String(
-                localized:
-                    "The smallest of the four. Cleans up a transcript and formats spoken lists. Does not use your dictionary."
-            )
         case .refine(.mini):
             return String(
                 localized:
@@ -86,7 +66,7 @@ struct LocalModelDetailPanel: View {
                         .foregroundStyle(AppTheme.Text.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    if refineModel == .v1 {
+                    if refineModel?.isRecommended == false {
                         notRecommendedNote
                     }
 
@@ -116,7 +96,7 @@ struct LocalModelDetailPanel: View {
                         RecommendedModelSeal(size: 13)
                     }
                 }
-                Text(verbatim: refineModel?.publisher ?? family.publisher)
+                Text(verbatim: family.publisher)
                     .font(.caption)
                     .foregroundStyle(AppTheme.Text.secondary)
                     .lineLimit(1)
