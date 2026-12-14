@@ -111,7 +111,7 @@ final class OfflineTranscribeCppService: TranscriptionService, @unchecked Sendab
         let options = RunOptions(
             timestamps: .none,
             itn: artifact.enablesInverseTextNormalization ? .on : .default,
-            transcriptStyle: nativeModel.supports(.transcriptStyle) ? .clean : .default,
+            transcriptStyle: nativeModel.supports(.transcriptStyle) ? .verbatim : .default,
             language: language,
             keepSpecialTags: false
         )
@@ -162,7 +162,7 @@ final class OfflineTranscribeCppService: TranscriptionService, @unchecked Sendab
         let options = RunOptions(
             timestamps: .word,
             itn: artifact.enablesInverseTextNormalization ? .on : .default,
-            transcriptStyle: nativeModel.supports(.transcriptStyle) ? .clean : .default,
+            transcriptStyle: nativeModel.supports(.transcriptStyle) ? .verbatim : .default,
             language: selectedLanguage(language, for: model),
             keepSpecialTags: false
         )
