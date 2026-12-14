@@ -117,7 +117,7 @@ extension AIService {
                 model: resolvedModel,
                 messages: messages,
                 systemPrompt: systemPrompt,
-                temperature: 0.3,
+                temperature: Self.chatTemperature(for: provider),
                 reasoningEffort: reasoningEffort,
                 extraBody: extraBody,
                 timeout: timeout,
