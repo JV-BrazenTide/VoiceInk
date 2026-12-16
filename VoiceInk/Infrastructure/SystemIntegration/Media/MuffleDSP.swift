@@ -28,6 +28,70 @@ struct MuffleTuning: Equatable {
     }
 }
 
+/// Hidden diagnostic probes, read on every engagement so `defaults write` takes effect without relaunching.
+struct MuffleProbes: Equatable {
+    static let noCrossfadeKey = "muffleProbeNoCrossfade"
+    static let overlapHandoverKey = "muffleProbeOverlapHandover"
+
+    static let off = MuffleProbes()
+
+    var noCrossfade: Bool
+    var overlapHandover: Bool
+
+    init(noCrossfade: Bool = false, overlapHandover: Bool = false) {
+        self.noCrossfade = noCrossfade
+        self.overlapHandover = overlapHandover
+    }
+
+    init(defaults: UserDefaults) {
+        noCrossfade = defaults.bool(forKey: Self.noCrossfadeKey)
+        overlapHandover = defaults.bool(forKey: Self.overlapHandoverKey)
+    }
+}
+
+/// Short linear output gain ramp used by Probe B (`muffleProbeOverlapHandover`) to overlap start and end handovers.
+struct MuffleHandoverRamp: Equatable {
+    static let durationSeconds = 0.015
+
+    enum Target: Equatable {
+        case full
+        case silent
+    }
+
+    let isEnabled: Bool
+    let totalSteps: Int
+    private(set) var stepIndex: Int
+    var target: Target
+
+    static let disabled = MuffleHandoverRamp(enabled: false, sampleRate: 48_000)
+
+    init(enabled: Bool, sampleRate: Double, target: Target = .full) {
+        isEnabled = enabled
+        totalSteps = max(1, Int((Self.durationSeconds * sampleRate).rounded()))
+        stepIndex = enabled ? 0 : totalSteps
+        self.target = target
+    }
+
+    var gain: Double {
+        guard isEnabled else { return 1 }
+        return Double(stepIndex) / Double(totalSteps)
+    }
+
+    var isAtFull: Bool { !isEnabled || stepIndex >= totalSteps }
+    var isAtSilence: Bool { isEnabled && stepIndex <= 0 }
+
+    mutating func step() -> Double {
+        guard isEnabled else { return 1 }
+        switch target {
+        case .full:
+            if stepIndex < totalSteps { stepIndex += 1 }
+        case .silent:
+            if stepIndex > 0 { stepIndex -= 1 }
+        }
+        return Double(stepIndex) / Double(totalSteps)
+    }
+}
+
 /// Linear progress, stepped once per sample toward the target, so a reversal starts from wherever it is.
 struct MuffleEnvelope {
     private(set) var progress: Double
@@ -77,7 +141,10 @@ enum MuffleCurve {
 
     static func gain(eased u: Double, dipDB: Double) -> Double { pow(10, dipDB * u / 20) }
 
-    static func wet(eased u: Double) -> Double { min(1, u / crossfadeEnd) }
+    static func wet(eased u: Double, noCrossfade: Bool = false) -> Double {
+        if noCrossfade { return u > 0 ? 1 : 0 }
+        return min(1, u / crossfadeEnd)
+    }
 }
 
 /// Topology-preserving-transform state-variable low-pass (Simper), stable under per-sample cutoff changes.
@@ -198,8 +265,16 @@ struct MuffleProcessor {
     private var coefficients: MuffleSVFCoefficients
     private var gain = 1.0
     private var wet = 0.0
+    private let noCrossfade: Bool
+    private var handoverRamp: MuffleHandoverRamp
 
-    init(tuning: MuffleTuning, sampleRate: Double, progress: Double = 0, muffled: Bool = false) {
+    init(
+        tuning: MuffleTuning,
+        sampleRate: Double,
+        progress: Double = 0,
+        muffled: Bool = false,
+        probes: MuffleProbes = .off
+    ) {
         let tuning = tuning.clamped
         envelope = MuffleEnvelope(tuning: tuning, sampleRate: sampleRate, progress: progress, muffled: muffled)
         self.sampleRate = sampleRate
@@ -209,6 +284,8 @@ struct MuffleProcessor {
         targetClosed = closed
         targetDipDB = dipDB
         coefficients = MuffleSVFCoefficients(cutoff: open, sampleRate: sampleRate)
+        noCrossfade = probes.noCrossfade
+        handoverRamp = MuffleHandoverRamp(enabled: probes.overlapHandover, sampleRate: sampleRate)
     }
 
     var progress: Double { envelope.progress }
@@ -216,6 +293,13 @@ struct MuffleProcessor {
     var muffled: Bool {
         get { envelope.muffled }
         set { envelope.muffled = newValue }
+    }
+
+    var handoverGain: Double { handoverRamp.gain }
+
+    var handoverTarget: MuffleHandoverRamp.Target {
+        get { handoverRamp.target }
+        set { handoverRamp.target = newValue }
     }
 
     /// Updates tuning on a running processor without resetting filter state; ramps cutoff and dip over 20 ms
@@ -272,14 +356,24 @@ struct MuffleProcessor {
             coefficients = MuffleSVFCoefficients(
                 cutoff: MuffleCurve.cutoff(eased: u, open: open, closed: closed), sampleRate: sampleRate)
             gain = MuffleCurve.gain(eased: u, dipDB: dipDB)
-            wet = MuffleCurve.wet(eased: u)
+            wet = (noCrossfade && p > 0) ? 1 : MuffleCurve.wet(eased: u, noCrossfade: noCrossfade)
         }
         // The filters run even when bypassed, so their state is warm when the fade starts.
         let fl = left.process(Double(l), coefficients)
         let fr = right.process(Double(r), coefficients)
-        if p == 0 { return (l, r) }
-        let dry = 1 - wet
-        return (Float(gain * (Double(l) * dry + fl * wet)), Float(gain * (Double(r) * dry + fr * wet)))
+        let outL: Float
+        let outR: Float
+        if p == 0 {
+            outL = l
+            outR = r
+        } else {
+            let dry = 1 - wet
+            outL = Float(gain * (Double(l) * dry + fl * wet))
+            outR = Float(gain * (Double(r) * dry + fr * wet))
+        }
+        guard handoverRamp.isEnabled else { return (outL, outR) }
+        let h = Float(handoverRamp.step())
+        return (outL * h, outR * h)
     }
 
     /// Zeroes every output buffer, then writes the processed tap into the plan's slots.

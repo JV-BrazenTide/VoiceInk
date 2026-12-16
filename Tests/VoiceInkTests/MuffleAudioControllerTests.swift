@@ -227,4 +227,18 @@ final class MuffleAudioControllerTests: XCTestCase {
         try await Task.sleep(nanoseconds: 1_250_000_000)
         XCTAssertEqual(r.engine.calls, ["engage", "release", "engage"])
     }
+
+    func testProbesDefaultToOffAndReadFromDefaults() {
+        let defaults = freshDefaults()
+        XCTAssertEqual(MuffleProbes(defaults: defaults), .off)
+
+        defaults.set(true, forKey: MuffleProbes.noCrossfadeKey)
+        XCTAssertEqual(MuffleProbes(defaults: defaults), MuffleProbes(noCrossfade: true, overlapHandover: false))
+
+        defaults.set(true, forKey: MuffleProbes.overlapHandoverKey)
+        XCTAssertEqual(MuffleProbes(defaults: defaults), MuffleProbes(noCrossfade: true, overlapHandover: true))
+
+        defaults.set(false, forKey: MuffleProbes.noCrossfadeKey)
+        XCTAssertEqual(MuffleProbes(defaults: defaults), MuffleProbes(noCrossfade: false, overlapHandover: true))
+    }
 }

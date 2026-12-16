@@ -530,6 +530,139 @@ final class MuffleDSPTests: XCTestCase {
         )
     }
 
+    // MARK: - Diagnostic probes (P1216-6)
+
+    func testProbeANoCrossfadeWetValueAndProcessorOutput() {
+        XCTAssertEqual(MuffleCurve.wet(eased: 0, noCrossfade: false), 0)
+        XCTAssertEqual(MuffleCurve.wet(eased: 0.04, noCrossfade: false), 0.5, accuracy: 1e-12)
+        XCTAssertEqual(MuffleCurve.wet(eased: 0.08, noCrossfade: false), 1)
+
+        XCTAssertEqual(MuffleCurve.wet(eased: 0, noCrossfade: true), 0)
+        XCTAssertEqual(MuffleCurve.wet(eased: 1e-6, noCrossfade: true), 1)
+        XCTAssertEqual(MuffleCurve.wet(eased: 0.04, noCrossfade: true), 1)
+        XCTAssertEqual(MuffleCurve.wet(eased: 0.08, noCrossfade: true), 1)
+        XCTAssertEqual(MuffleCurve.wet(eased: 0.5, noCrossfade: true), 1)
+
+        // At progress 0, Probe A still passes input bit-exact dry.
+        let rate = 48_000.0
+        var probeA = MuffleProcessor(
+            tuning: .defaults, sampleRate: rate, progress: 0, muffled: false,
+            probes: MuffleProbes(noCrossfade: true)
+        )
+        let (dryL, dryR) = probeA.next(0.75, -0.25)
+        XCTAssertEqual(dryL.bitPattern, Float(0.75).bitPattern)
+        XCTAssertEqual(dryR.bitPattern, Float(-0.25).bitPattern)
+
+        // On the very first sample above progress 0 (far below crossfadeEnd 0.08), Probe A outputs 100% filtered.
+        var filterRef = MuffleLowPass()
+        let open = MuffleCurve.openCutoff(sampleRate: rate)
+        let closed = MuffleCurve.closedCutoff(MuffleTuning.defaults.cutoffHz, sampleRate: rate)
+        _ = filterRef.process(0.75, MuffleSVFCoefficients(cutoff: open, sampleRate: rate))
+
+        probeA.muffled = true
+        let (outL, _) = probeA.next(-0.5, 0.25)
+        let u = MuffleCurve.eased(probeA.progress)
+        XCTAssertLessThan(u, MuffleCurve.crossfadeEnd)
+        let coeffs = MuffleSVFCoefficients(cutoff: MuffleCurve.cutoff(eased: u, open: open, closed: closed), sampleRate: rate)
+        let expectedFiltered = Float(MuffleCurve.gain(eased: u, dipDB: MuffleTuning.defaults.dipDB) * filterRef.process(-0.5, coeffs))
+        XCTAssertEqual(outL.bitPattern, expectedFiltered.bitPattern)
+
+        // With both probes off, output is bit-for-bit identical to default MuffleProcessor across fade-in and fade-out.
+        var baseline = MuffleProcessor(tuning: .defaults, sampleRate: rate, muffled: true)
+        var probesOff = MuffleProcessor(tuning: .defaults, sampleRate: rate, muffled: true, probes: .off)
+        var random = SeededRandom(seed: 42)
+        for sample in 0..<24_000 {
+            if sample == 16_000 {
+                baseline.muffled = false
+                probesOff.muffled = false
+            }
+            let l = random.nextSample()
+            let r = random.nextSample()
+            let a = baseline.next(l, r)
+            let b = probesOff.next(l, r)
+            XCTAssertEqual(a.0.bitPattern, b.0.bitPattern)
+            XCTAssertEqual(a.1.bitPattern, b.1.bitPattern)
+        }
+    }
+
+    func testProbeBHandoverRampMathAndProcessorGating() {
+        var disabled = MuffleHandoverRamp.disabled
+        XCTAssertFalse(disabled.isEnabled)
+        XCTAssertEqual(disabled.gain, 1)
+        XCTAssertTrue(disabled.isAtFull)
+        XCTAssertFalse(disabled.isAtSilence)
+        disabled.target = .silent
+        XCTAssertEqual(disabled.step(), 1)
+
+        for rate in [44_100.0, 48_000.0] {
+            var ramp = MuffleHandoverRamp(enabled: true, sampleRate: rate)
+            XCTAssertTrue(ramp.isEnabled)
+            XCTAssertEqual(ramp.gain, 0)
+            XCTAssertFalse(ramp.isAtFull)
+            XCTAssertTrue(ramp.isAtSilence)
+
+            var previous = 0.0
+            var steps = 0
+            while !ramp.isAtFull {
+                let g = ramp.step()
+                XCTAssertGreaterThan(g, previous)
+                XCTAssertLessThanOrEqual(g, 1)
+                previous = g
+                steps += 1
+            }
+            XCTAssertEqual(Double(steps), (MuffleHandoverRamp.durationSeconds * rate).rounded(), accuracy: 1, "fade in at \(rate)")
+            XCTAssertEqual(ramp.step(), 1, "holds at 1")
+
+            ramp.target = .silent
+            steps = 0
+            while !ramp.isAtSilence {
+                let g = ramp.step()
+                XCTAssertLessThan(g, previous)
+                XCTAssertGreaterThanOrEqual(g, 0)
+                previous = g
+                steps += 1
+            }
+            XCTAssertEqual(Double(steps), (MuffleHandoverRamp.durationSeconds * rate).rounded(), accuracy: 1, "fade out at \(rate)")
+            XCTAssertEqual(ramp.step(), 0, "holds at 0")
+        }
+
+        // Mid-ramp reversal from half gain smoothly ramps back to silence.
+        var reverseRamp = MuffleHandoverRamp(enabled: true, sampleRate: 48_000)
+        for _ in 0..<360 { _ = reverseRamp.step() }
+        XCTAssertEqual(reverseRamp.gain, 0.5, accuracy: 1e-9)
+        reverseRamp.target = .silent
+        var reverseSteps = 0
+        while !reverseRamp.isAtSilence {
+            _ = reverseRamp.step()
+            reverseSteps += 1
+        }
+        XCTAssertEqual(reverseSteps, 360)
+
+        // End-to-end in MuffleProcessor: starts from near silence, reaches full after 15 ms, and fades dry signal at progress 0 to exact zero.
+        let rate = 48_000.0
+        var processor = MuffleProcessor(
+            tuning: .defaults, sampleRate: rate, progress: 0, muffled: false,
+            probes: MuffleProbes(overlapHandover: true)
+        )
+        let first = processor.next(1.0, -1.0)
+        XCTAssertEqual(Double(first.0), 1.0 / 720.0, accuracy: 1e-5)
+        XCTAssertEqual(Double(first.1), -1.0 / 720.0, accuracy: 1e-5)
+        for _ in 1..<720 { _ = processor.next(1.0, -1.0) }
+        XCTAssertEqual(processor.handoverGain, 1.0, accuracy: 1e-12)
+        let full = processor.next(0.5, -0.25)
+        XCTAssertEqual(full.0, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(full.1, -0.25, accuracy: 1e-6)
+
+        // At progress == 0 (end of muffle fade-out), switching handoverTarget to .silent must still fade output to 0.
+        XCTAssertEqual(processor.progress, 0)
+        processor.handoverTarget = .silent
+        var last = (Float(1), Float(1))
+        for _ in 0..<720 { last = processor.next(0.5, -0.25) }
+        XCTAssertEqual(processor.handoverGain, 0)
+        XCTAssertEqual(last.0, 0)
+        XCTAssertEqual(last.1, 0)
+    }
+
     // MARK: - Helpers
 
     private func run(_ processor: inout MuffleProcessor, interleavedStereo input: [Float]) -> ([Float], Bool) {
