@@ -14,6 +14,7 @@ class Recorder: NSObject, ObservableObject {
     var recordingDeviceNotificationTask: Task<Void, Never>?
     private let mediaController = MediaController.shared
     private let playbackController = PlaybackController.shared
+    private let muffleController = MuffleAudioController.shared
     /// Dedicated serial queue for hardware setup.
     let audioSetupQueue = DispatchQueue(label: "com.prakashjoshipax.voiceink.audioSetup", qos: .userInitiated)
     private let recordingAudioActionDelayNanoseconds: UInt64 = 220_000_000
@@ -64,10 +65,11 @@ class Recorder: NSObject, ObservableObject {
         let playbackSessionID = playbackController.beginRecordingSession()
         self.playbackSessionID = playbackSessionID
         mediaController.beginRecordingSession(sessionID: playbackSessionID)
+        muffleController.startMuffle(sessionID: playbackSessionID)
         audioRestorationTask?.cancel()
         audioRestorationTask = nil
         pauseMedia(sessionID: playbackSessionID)
-        muteSystemAudio(sessionID: playbackSessionID)
+        if !muffleController.isMuffleEnabled { muteSystemAudio(sessionID: playbackSessionID) }
 
         let coreAudioRecorder = recorder ?? CoreAudioRecorder()
         coreAudioRecorder.onAudioChunk = onAudioChunk
@@ -107,7 +109,7 @@ class Recorder: NSObject, ObservableObject {
         }
     }
 
-    func stopRecording() async {
+    func stopRecording(skipMuffleResumeDelay: Bool = false) async {
         recordingDeviceNotificationTask?.cancel()
         recordingDeviceNotificationTask = nil
         let playbackSessionID = self.playbackSessionID
@@ -128,6 +130,7 @@ class Recorder: NSObject, ObservableObject {
         onAudioChunk = nil
 
         resetAudioMeter()
+        muffleController.stopMuffle(sessionID: playbackSessionID, skipResumeDelay: skipMuffleResumeDelay)
 
         audioRestorationTask?.cancel()
         audioRestorationTask = Task {

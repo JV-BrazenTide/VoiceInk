@@ -6,6 +6,7 @@ struct AudioSetupView: View {
     @ObservedObject private var audioDeviceManager = AudioDeviceManager.shared
     @ObservedObject private var mediaController = MediaController.shared
     @ObservedObject private var playbackController = PlaybackController.shared
+    @ObservedObject private var muffleController = MuffleAudioController.shared
     @State private var microphoneSourceBeforePriorityOrder: MicrophoneSourceSelection = .systemDefault
     @State private var refreshIconRotation = 0.0
 
@@ -33,6 +34,7 @@ struct AudioSetupView: View {
 
                 Toggle("Pause Media While Recording", isOn: $playbackController.isPauseMediaEnabled)
                     .searchAnchor(.pauseMediaWhileRecording)
+                MuffleAudioSettingsRows()
 
                 SettingsPicker(
                     "Resume Delay",
@@ -314,7 +316,7 @@ struct AudioSetupView: View {
     }
 
     private var canEditResumeDelay: Bool {
-        mediaController.isSystemMuteEnabled || playbackController.isPauseMediaEnabled
+        mediaController.isSystemMuteEnabled || playbackController.isPauseMediaEnabled || muffleController.isMuffleEnabled
     }
 
     private func movePrioritizedDeviceUp(_ device: PrioritizedDevice) {
