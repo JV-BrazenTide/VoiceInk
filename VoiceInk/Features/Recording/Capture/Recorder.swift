@@ -109,7 +109,7 @@ class Recorder: NSObject, ObservableObject {
         }
     }
 
-    func stopRecording(skipMuffleResumeDelay: Bool = false) async {
+    func stopRecording() async {
         recordingDeviceNotificationTask?.cancel()
         recordingDeviceNotificationTask = nil
         let playbackSessionID = self.playbackSessionID
@@ -130,7 +130,7 @@ class Recorder: NSObject, ObservableObject {
         onAudioChunk = nil
 
         resetAudioMeter()
-        muffleController.stopMuffle(sessionID: playbackSessionID, skipResumeDelay: skipMuffleResumeDelay)
+        muffleController.stopMuffle(sessionID: playbackSessionID)
 
         audioRestorationTask?.cancel()
         audioRestorationTask = Task {

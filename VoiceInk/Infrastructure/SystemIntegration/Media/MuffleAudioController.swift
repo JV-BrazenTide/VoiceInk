@@ -2,8 +2,8 @@ import AppKit
 import Combine
 import Foundation
 
-/// Muffle Audio While Recording. Mute and Pause are watched, not edited: turning one of the three on turns the
-/// other two off.
+/// Muffle Audio While Recording. Mute and Pause are watched, not edited: turning Muffle on turns them off, and
+/// turning either on turns Muffle off.
 @MainActor
 final class MuffleAudioController: ObservableObject {
     static let shared = MuffleAudioController(
@@ -38,9 +38,14 @@ final class MuffleAudioController: ObservableObject {
             defaults.set(isMuffleEnabled, forKey: Self.enabledKey)
             if isMuffleEnabled {
                 siblings.forEach { $0.turnOff() }
-            } else if activeSession != nil {
-                activeSession = nil
-                engine.release()
+            } else {
+                cancelPreview()
+                releaseTask?.cancel()
+                releaseTask = nil
+                if activeSession != nil {
+                    activeSession = nil
+                    engine.release()
+                }
             }
         }
     }
@@ -78,7 +83,7 @@ final class MuffleAudioController: ObservableObject {
         isMuffleEnabled = defaults.bool(forKey: Self.enabledKey)
         tuning = MuffleTuning(defaults: defaults)
 
-        engine.onFailure = { [weak self] failure in self?.engineFailed(failure) }
+        engine.onFailure = { [weak self] sessionID, failure in self?.engineFailed(sessionID, failure) }
         for sibling in siblings {
             // dropFirst: launch never flips a stored setting; Recorder skips Mute while Muffle is on.
             sibling.isOn.dropFirst().filter { $0 }.sink { [weak self] _ in self?.isMuffleEnabled = false }
@@ -94,10 +99,9 @@ final class MuffleAudioController: ObservableObject {
         engage(sessionID)
     }
 
-    /// `skipResumeDelay` on cancel: the fade-out still runs.
-    func stopMuffle(sessionID: UUID?, skipResumeDelay: Bool = false) {
+    func stopMuffle(sessionID: UUID?) {
         guard let sessionID, sessionID == activeSession else { return }
-        let delay = skipResumeDelay ? 0 : resumeDelay()
+        let delay = resumeDelay()
         releaseTask?.cancel()
         guard delay > 0 else {
             finish(sessionID)
@@ -112,17 +116,21 @@ final class MuffleAudioController: ObservableObject {
 
     /// Glide in, hold, glide out over whatever is playing, without dictating.
     func preview() {
-        guard isMuffleEnabled, activeSession == nil else { return }
+        guard isMuffleEnabled, activeSession == nil, !isPreviewing else { return }
         let sessionID = UUID()
-        engage(sessionID)
+        cancelPreview()
         isPreviewing = true
+        engage(sessionID, forPreview: true)
+        guard activeSession == sessionID else { return }
         let tuning = tuning
-        previewTask?.cancel()
         previewTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64((tuning.fadeInMs / 1000 + Self.previewHoldSeconds) * 1_000_000_000))
+            guard !Task.isCancelled else { return }
             self?.finish(sessionID)
             try? await Task.sleep(nanoseconds: UInt64(tuning.fadeOutMs / 1000 * 1_000_000_000))
+            guard !Task.isCancelled else { return }
             self?.isPreviewing = false
+            self?.previewTask = nil
         }
     }
 
@@ -130,12 +138,19 @@ final class MuffleAudioController: ObservableObject {
         tuning = .defaults
     }
 
-    private func engage(_ sessionID: UUID) {
+    private func engage(_ sessionID: UUID, forPreview: Bool = false) {
+        if !forPreview { cancelPreview() }
         releaseTask?.cancel()
         releaseTask = nil
         activeSession = sessionID
         engagedSession = sessionID
-        engine.engage(tuning: tuning)
+        engine.engage(sessionID: sessionID, tuning: tuning)
+    }
+
+    private func cancelPreview() {
+        previewTask?.cancel()
+        previewTask = nil
+        isPreviewing = false
     }
 
     private func finish(_ sessionID: UUID) {
@@ -144,10 +159,14 @@ final class MuffleAudioController: ObservableObject {
         engine.release()
     }
 
-    private func engineFailed(_ failure: MuffleFailure) {
-        activeSession = nil
-        guard let session = engagedSession, notifiedSession != session else { return }
-        notifiedSession = session
+    private func engineFailed(_ sessionID: UUID, _ failure: MuffleFailure) {
+        guard sessionID == engagedSession else { return }
+        releaseTask?.cancel()
+        releaseTask = nil
+        if activeSession == sessionID { activeSession = nil }
+        cancelPreview()
+        guard notifiedSession != sessionID else { return }
+        notifiedSession = sessionID
         notify(failure)
     }
 

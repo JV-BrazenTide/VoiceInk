@@ -249,6 +249,218 @@ final class MuffleDSPTests: XCTestCase {
         XCTAssertEqual(output.values(0), [0, 0, 0, 0, 0, 0])
     }
 
+    // MARK: - Channel independence, high-frequency crossfade, live tuning, lifecycle rules
+
+    func testLeftAndRightStayIndependentUnderFullMuffle() {
+        let rate = 48_000.0
+        let frames = Int(rate)
+        let plan = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [2], stereoPair: (1, 2))!
+
+        // Left gets 100 Hz, right gets silence: right output must remain bit-exact zero.
+        var silentRightIn = [Float](repeating: 0, count: frames * 2)
+        for n in 0..<frames {
+            silentRightIn[n * 2] = Float(sin(2 * .pi * 100 * Double(n) / rate))
+        }
+        var proc1 = MuffleProcessor(tuning: .defaults, sampleRate: rate, progress: 1, muffled: true)
+        let out1 = TestBuffers([[Float](repeating: 9, count: frames * 2)])
+        _ = proc1.render(input: TestBuffers([silentRightIn]), output: out1, plan: plan)
+        let rendered1 = out1.values(0)
+        var maxAbsRight: Float = 0
+        var sumInL = 0.0, sumOutL = 0.0
+        for n in 0..<frames {
+            maxAbsRight = max(maxAbsRight, abs(rendered1[n * 2 + 1]))
+            if n >= frames / 2 {
+                let x = Double(silentRightIn[n * 2])
+                let y = Double(rendered1[n * 2])
+                sumInL += x * x
+                sumOutL += y * y
+            }
+        }
+        XCTAssertEqual(maxAbsRight, 0)
+        XCTAssertEqual(10 * log10(sumOutL / sumInL), -10, accuracy: 1)
+
+        // Left gets 100 Hz, right gets 4 kHz: each channel must match an isolated processor bit-for-bit.
+        var dualIn = [Float](repeating: 0, count: frames * 2)
+        for n in 0..<frames {
+            dualIn[n * 2] = Float(sin(2 * .pi * 100 * Double(n) / rate))
+            dualIn[n * 2 + 1] = Float(sin(2 * .pi * 4_000 * Double(n) / rate))
+        }
+        var stereo = MuffleProcessor(tuning: .defaults, sampleRate: rate, progress: 1, muffled: true)
+        var refLeft = MuffleProcessor(tuning: .defaults, sampleRate: rate, progress: 1, muffled: true)
+        var refRight = MuffleProcessor(tuning: .defaults, sampleRate: rate, progress: 1, muffled: true)
+        let dualOut = TestBuffers([[Float](repeating: 9, count: frames * 2)])
+        _ = stereo.render(input: TestBuffers([dualIn]), output: dualOut, plan: plan)
+        let renderedDual = dualOut.values(0)
+
+        var sumInR = 0.0, sumOutR = 0.0
+        sumInL = 0
+        sumOutL = 0
+        for n in 0..<frames {
+            let xl = dualIn[n * 2]
+            let xr = dualIn[n * 2 + 1]
+            let (expectedL, _) = refLeft.next(xl, 0)
+            let (_, expectedR) = refRight.next(0, xr)
+            XCTAssertEqual(renderedDual[n * 2].bitPattern, expectedL.bitPattern)
+            XCTAssertEqual(renderedDual[n * 2 + 1].bitPattern, expectedR.bitPattern)
+            if n >= frames / 2 {
+                sumInL += Double(xl * xl)
+                sumOutL += Double(renderedDual[n * 2] * renderedDual[n * 2])
+                sumInR += Double(xr * xr)
+                sumOutR += Double(renderedDual[n * 2 + 1] * renderedDual[n * 2 + 1])
+            }
+        }
+        XCTAssertEqual(10 * log10(sumOutL / sumInL), -10, accuracy: 1)
+        XCTAssertLessThan(10 * log10(sumOutR / sumInR), -50)
+    }
+
+    func testFourKilohertzReversalThroughCrossfadeIsContinuous() {
+        let rate = 48_000.0
+        let w = 2 * .pi * 4_000 / rate
+        let twoCosW = 2 * cos(w)
+        var processor = MuffleProcessor(tuning: .defaults, sampleRate: rate, progress: 0, muffled: false)
+        var n = 0
+        var y1 = 0.0
+        var y2 = 0.0
+        var largestJump = 0.0
+
+        func tick(measure: Bool) {
+            let x = Float(0.5 * sin(w * Double(n)))
+            let (y, _) = processor.next(x, x)
+            let yd = Double(y)
+            if measure {
+                // For a continuous 4 kHz sinusoid, y[n] - 2*cos(w)*y[n-1] + y[n-2] == 0; a click spikes by its step height.
+                largestJump = max(largestJump, abs(yd - twoCosW * y1 + y2))
+            }
+            y2 = y1
+            y1 = yd
+            n += 1
+        }
+
+        // Warm the filter at progress 0, just like live playback before a dictation begins.
+        for _ in 0..<240 { tick(measure: false) }
+
+        // Glide in past u = 0.08 (p ≈ 0.1818), then reverse all the way back to progress 0.
+        processor.muffled = true
+        while processor.progress < 0.25 { tick(measure: true) }
+        processor.muffled = false
+        while processor.progress > 0 { tick(measure: true) }
+        for _ in 0..<24 { tick(measure: true) }
+
+        // Glide in to mid-crossfade (p = 0.10, u ≈ 0.024), reverse down, then reverse up past u = 0.08.
+        processor.muffled = true
+        while processor.progress < 0.10 { tick(measure: true) }
+        processor.muffled = false
+        while processor.progress > 0.04 { tick(measure: true) }
+        processor.muffled = true
+        while processor.progress < 0.30 { tick(measure: true) }
+
+        XCTAssertLessThan(largestJump, 0.02)
+    }
+
+    func testUpdatingTuningMidFadeOutTakesEffectSmoothly() {
+        let rate = 48_000.0
+        let initial = MuffleTuning(cutoffHz: 250, dipDB: -20, fadeInMs: 100, fadeOutMs: 100)
+        let updated = MuffleTuning(cutoffHz: 1_000, dipDB: 0, fadeInMs: 500, fadeOutMs: 400)
+        var processor = MuffleProcessor(tuning: initial, sampleRate: rate, progress: 1, muffled: false)
+
+        var n = 0
+        var previousOutput: Float = 0
+        var largestJump: Float = 0
+        func tick(measure: Bool) {
+            let x = Float(0.5 * sin(2 * .pi * 100 * Double(n) / rate))
+            let (y, _) = processor.next(x, x)
+            if measure { largestJump = max(largestJump, abs(y - previousOutput)) }
+            previousOutput = y
+            n += 1
+        }
+
+        // Fade out to halfway so filter state is warm and progress > 0.
+        while processor.progress > 0.5 { tick(measure: false) }
+        let reversedFrom = processor.progress
+
+        processor.updateTuning(updated)
+        processor.muffled = true
+        var stepsToFull = 0
+        while processor.progress < 1 {
+            tick(measure: true)
+            stepsToFull += 1
+        }
+
+        let expectedSteps = ((1 - reversedFrom) * 0.500 * rate).rounded(.up)
+        XCTAssertEqual(Double(stepsToFull), expectedSteps, accuracy: 2, "uses the new 500 ms fade-in")
+        XCTAssertLessThan(largestJump, 0.02, "no audible jump across -20 dB to 0 dB / 250 Hz to 1000 Hz")
+        XCTAssertEqual(processor.cutoffAndGain.cutoff, 1_000, accuracy: 1e-6)
+        XCTAssertEqual(processor.cutoffAndGain.gain, 1.0, accuracy: 1e-6)
+
+        // At progress 0, tuning updates snap immediately.
+        var idle = MuffleProcessor(tuning: initial, sampleRate: rate, progress: 0, muffled: false)
+        idle.updateTuning(updated)
+        idle.muffled = true
+        while idle.progress < 1 { _ = idle.next(0, 0) }
+        XCTAssertEqual(idle.cutoffAndGain.cutoff, 1_000, accuracy: 1e-6)
+        XCTAssertEqual(idle.cutoffAndGain.gain, 1.0, accuracy: 1e-6)
+    }
+
+    func testFadeOutDeadlineAndStallDecisions() {
+        let deadline = MuffleFadeOut.deadline(releasedAt: 100.0, fadeOutMs: 450)
+        XCTAssertEqual(deadline, 100.95, accuracy: 1e-12)
+
+        XCTAssertFalse(MuffleFadeOut.shouldStop(wanted: true, progress: 0, now: 200, deadline: deadline))
+        XCTAssertTrue(MuffleFadeOut.shouldStop(wanted: false, progress: 0, now: 100.1, deadline: deadline))
+        XCTAssertFalse(MuffleFadeOut.shouldStop(wanted: false, progress: 0.4, now: 100.94, deadline: deadline))
+        XCTAssertTrue(MuffleFadeOut.shouldStop(wanted: false, progress: 0.4, now: 100.95, deadline: deadline))
+        XCTAssertTrue(MuffleFadeOut.shouldStop(wanted: false, progress: 0.4, now: 105.0, deadline: deadline))
+        XCTAssertFalse(MuffleFadeOut.shouldStop(wanted: false, progress: 0.4, now: 105.0, deadline: nil))
+
+        XCTAssertFalse(MuffleFadeOut.isIOStalled(now: 100.24, lastActivityAt: 100.0))
+        XCTAssertTrue(MuffleFadeOut.isIOStalled(now: 100.25, lastActivityAt: 100.0))
+    }
+
+    func testOutputSignatureNeedsRebuildOnlyWhenSomethingChanged() {
+        let running = MuffleOutputSignature(
+            outputDeviceID: 42,
+            nominalSampleRate: 48_000,
+            outputChannelLayout: [2],
+            preferredStereoLeft: 1,
+            preferredStereoRight: 2,
+            tapChannelCount: 2
+        )
+        XCTAssertFalse(MuffleOutputSignature.needsRebuild(
+            running: running, current: running, outputAlive: true, aggregateAlive: true))
+        XCTAssertTrue(MuffleOutputSignature.needsRebuild(
+            running: running, current: running, outputAlive: false, aggregateAlive: true))
+        XCTAssertTrue(MuffleOutputSignature.needsRebuild(
+            running: running, current: running, outputAlive: true, aggregateAlive: false))
+        XCTAssertTrue(MuffleOutputSignature.needsRebuild(
+            running: running, current: nil, outputAlive: true, aggregateAlive: true))
+
+        var differentDevice = running
+        differentDevice.outputDeviceID = 99
+        XCTAssertTrue(MuffleOutputSignature.needsRebuild(
+            running: running, current: differentDevice, outputAlive: true, aggregateAlive: true))
+
+        var differentRate = running
+        differentRate.nominalSampleRate = 44_100
+        XCTAssertTrue(MuffleOutputSignature.needsRebuild(
+            running: running, current: differentRate, outputAlive: true, aggregateAlive: true))
+
+        var differentLayout = running
+        differentLayout.outputChannelLayout = [1, 1]
+        XCTAssertTrue(MuffleOutputSignature.needsRebuild(
+            running: running, current: differentLayout, outputAlive: true, aggregateAlive: true))
+
+        var differentStereo = running
+        differentStereo.preferredStereoLeft = 3
+        differentStereo.preferredStereoRight = 4
+        XCTAssertTrue(MuffleOutputSignature.needsRebuild(
+            running: running, current: differentStereo, outputAlive: true, aggregateAlive: true))
+
+        var differentTap = running
+        differentTap.tapChannelCount = 1
+        XCTAssertTrue(MuffleOutputSignature.needsRebuild(
+            running: running, current: differentTap, outputAlive: true, aggregateAlive: true))
+    }
+
     // MARK: - Helpers
 
     private func run(_ processor: inout MuffleProcessor, interleavedStereo input: [Float]) -> ([Float], Bool) {

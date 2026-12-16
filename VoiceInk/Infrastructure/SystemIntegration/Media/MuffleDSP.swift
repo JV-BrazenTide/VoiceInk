@@ -32,13 +32,19 @@ struct MuffleTuning: Equatable {
 struct MuffleEnvelope {
     private(set) var progress: Double
     var muffled: Bool
-    private let inStep: Double
-    private let outStep: Double
+    private var inStep: Double
+    private var outStep: Double
 
     init(tuning: MuffleTuning, sampleRate: Double, progress: Double = 0, muffled: Bool = false) {
         let tuning = tuning.clamped
         self.progress = min(max(progress, 0), 1)
         self.muffled = muffled
+        inStep = 1 / max(tuning.fadeInMs / 1000 * sampleRate, 1)
+        outStep = 1 / max(tuning.fadeOutMs / 1000 * sampleRate, 1)
+    }
+
+    mutating func updateDurations(tuning: MuffleTuning, sampleRate: Double) {
+        let tuning = tuning.clamped
         inStep = 1 / max(tuning.fadeInMs / 1000 * sampleRate, 1)
         outStep = 1 / max(tuning.fadeOutMs / 1000 * sampleRate, 1)
     }
@@ -174,11 +180,18 @@ protocol MuffleBufferList {
 }
 
 struct MuffleProcessor {
+    static let tuningRampSeconds = 0.02
+
     private var envelope: MuffleEnvelope
     private let sampleRate: Double
     private let open: Double
-    private let closed: Double
-    private let dipDB: Double
+    private var closed: Double
+    private var dipDB: Double
+    private var targetClosed: Double
+    private var targetDipDB: Double
+    private var closedStepRatio = 1.0
+    private var dipDBStep = 0.0
+    private var tuningRampRemaining = 0
     private var left = MuffleLowPass()
     private var right = MuffleLowPass()
     private var cachedProgress = -1.0
@@ -193,6 +206,8 @@ struct MuffleProcessor {
         open = MuffleCurve.openCutoff(sampleRate: sampleRate)
         closed = MuffleCurve.closedCutoff(tuning.cutoffHz, sampleRate: sampleRate)
         dipDB = tuning.dipDB
+        targetClosed = closed
+        targetDipDB = dipDB
         coefficients = MuffleSVFCoefficients(cutoff: open, sampleRate: sampleRate)
     }
 
@@ -203,6 +218,28 @@ struct MuffleProcessor {
         set { envelope.muffled = newValue }
     }
 
+    /// Updates tuning on a running processor without resetting filter state; ramps cutoff and dip over 20 ms
+    /// when progress > 0 so changing sliders during a fade-out has no audible jump.
+    mutating func updateTuning(_ newTuning: MuffleTuning) {
+        let clamped = newTuning.clamped
+        envelope.updateDurations(tuning: clamped, sampleRate: sampleRate)
+        let newClosed = MuffleCurve.closedCutoff(clamped.cutoffHz, sampleRate: sampleRate)
+        let newDipDB = clamped.dipDB
+        targetClosed = newClosed
+        targetDipDB = newDipDB
+        if envelope.progress == 0 || (newClosed == closed && newDipDB == dipDB) {
+            closed = newClosed
+            dipDB = newDipDB
+            tuningRampRemaining = 0
+            cachedProgress = -1
+        } else {
+            let steps = max(1, Int((Self.tuningRampSeconds * sampleRate).rounded()))
+            closedStepRatio = pow(newClosed / closed, 1.0 / Double(steps))
+            dipDBStep = (newDipDB - dipDB) / Double(steps)
+            tuningRampRemaining = steps
+        }
+    }
+
     /// The current cutoff and gain, for tests.
     var cutoffAndGain: (cutoff: Double, gain: Double) {
         let u = MuffleCurve.eased(envelope.progress)
@@ -211,7 +248,25 @@ struct MuffleProcessor {
 
     mutating func next(_ l: Float, _ r: Float) -> (Float, Float) {
         let p = envelope.step()
-        if p != cachedProgress {
+        var tuningStepped = false
+        if tuningRampRemaining > 0 {
+            if p == 0 {
+                closed = targetClosed
+                dipDB = targetDipDB
+                tuningRampRemaining = 0
+            } else {
+                tuningRampRemaining -= 1
+                if tuningRampRemaining == 0 {
+                    closed = targetClosed
+                    dipDB = targetDipDB
+                } else {
+                    closed *= closedStepRatio
+                    dipDB += dipDBStep
+                }
+            }
+            tuningStepped = true
+        }
+        if p != cachedProgress || tuningStepped {
             cachedProgress = p
             let u = MuffleCurve.eased(p)
             coefficients = MuffleSVFCoefficients(
@@ -273,5 +328,48 @@ struct MuffleProcessor {
             }
         }
         return (frames, silent)
+    }
+}
+
+// MARK: - Engine lifecycle rules (no Core Audio)
+
+/// Fade-out deadline and IO-stall decisions for tearing down a tap when its IO proc stops being called.
+enum MuffleFadeOut {
+    static let marginSeconds = 0.5
+    static let ioStallSeconds = 0.25
+
+    static func deadline(releasedAt: TimeInterval, fadeOutMs: Double) -> TimeInterval {
+        releasedAt + max(0, fadeOutMs) / 1000 + marginSeconds
+    }
+
+    static func shouldStop(wanted: Bool, progress: Double, now: TimeInterval, deadline: TimeInterval?) -> Bool {
+        guard !wanted else { return false }
+        if progress <= 0 { return true }
+        if let deadline, now >= deadline { return true }
+        return false
+    }
+
+    static func isIOStalled(now: TimeInterval, lastActivityAt: TimeInterval) -> Bool {
+        now - lastActivityAt >= ioStallSeconds
+    }
+}
+
+/// Snapshot of the output properties a running tap depends on, used to skip no-op rebuilds.
+struct MuffleOutputSignature: Equatable {
+    var outputDeviceID: UInt32
+    var nominalSampleRate: Double
+    var outputChannelLayout: [Int]
+    var preferredStereoLeft: Int?
+    var preferredStereoRight: Int?
+    var tapChannelCount: Int
+
+    static func needsRebuild(
+        running: MuffleOutputSignature,
+        current: MuffleOutputSignature?,
+        outputAlive: Bool,
+        aggregateAlive: Bool
+    ) -> Bool {
+        guard outputAlive, aggregateAlive, let current else { return true }
+        return running != current
     }
 }

@@ -780,7 +780,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
     private func finishActiveRecorderCancellation() async {
         activeRecordingStartID = nil
         clearActiveRecordingContext()
-        await recorder.stopRecording(skipMuffleResumeDelay: true)
+        await recorder.stopRecording()
         await saveCanceledRecording()
         recordedFile = nil
         partialTranscript = ""

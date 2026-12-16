@@ -4,12 +4,16 @@ import XCTest
 
 @MainActor
 final class MuffleAudioControllerTests: XCTestCase {
+    private static let suiteName = "MuffleAudioControllerTests"
+
     private final class FakeEngine: MuffleEngine {
-        var onFailure: ((MuffleFailure) -> Void)?
+        var onFailure: ((UUID, MuffleFailure) -> Void)?
         var calls: [String] = []
+        var sessions: [UUID] = []
         var tunings: [MuffleTuning] = []
-        func engage(tuning: MuffleTuning) {
+        func engage(sessionID: UUID, tuning: MuffleTuning) {
             calls.append("engage")
+            sessions.append(sessionID)
             tunings.append(tuning)
         }
         func release() { calls.append("release") }
@@ -24,10 +28,15 @@ final class MuffleAudioControllerTests: XCTestCase {
         let notices: () -> [MuffleFailure]
     }
 
-    /// A fixed suite, cleared first: a random name leaves a stray plist each run (P1108-9).
+    override func tearDown() {
+        UserDefaults(suiteName: Self.suiteName)?.removePersistentDomain(forName: Self.suiteName)
+        super.tearDown()
+    }
+
+    /// A fixed suite, cleared before and after: a random name leaves a stray plist each run (P1108-9).
     private func freshDefaults() -> UserDefaults {
-        let defaults = UserDefaults(suiteName: "MuffleAudioControllerTests")!
-        defaults.removePersistentDomain(forName: "MuffleAudioControllerTests")
+        let defaults = UserDefaults(suiteName: Self.suiteName)!
+        defaults.removePersistentDomain(forName: Self.suiteName)
         return defaults
     }
 
@@ -88,14 +97,6 @@ final class MuffleAudioControllerTests: XCTestCase {
         XCTAssertEqual(r.engine.calls, ["engage", "engage", "release"])
     }
 
-    func testCancelSkipsTheResumeDelay() {
-        let r = rig(delay: 5)
-        let a = UUID()
-        r.controller.startMuffle(sessionID: a)
-        r.controller.stopMuffle(sessionID: a, skipResumeDelay: true)
-        XCTAssertEqual(r.engine.calls, ["engage", "release"])
-    }
-
     func testMuffleMuteAndPauseAreOneOrTheOther() {
         // Joey's settings: Pause on, Mute off.
         let r = rig(enabled: false, mute: false, pause: true)
@@ -124,15 +125,26 @@ final class MuffleAudioControllerTests: XCTestCase {
         let r = rig()
         let a = UUID(), b = UUID()
         r.controller.startMuffle(sessionID: a)
-        r.engine.onFailure?(.permission)
-        r.engine.onFailure?(.permission)
+        r.engine.onFailure?(a, .permission)
+        r.engine.onFailure?(a, .permission)
         XCTAssertEqual(r.notices(), [.permission])
         r.controller.stopMuffle(sessionID: a)
         XCTAssertEqual(r.engine.calls, ["engage"], "the engine already tore down")
 
         r.controller.startMuffle(sessionID: b)
-        r.engine.onFailure?(.permission)
+        r.engine.onFailure?(b, .permission)
         XCTAssertEqual(r.notices(), [.permission, .permission])
+    }
+
+    func testStaleFailureFromEarlierSessionIsIgnored() {
+        let r = rig()
+        let a = UUID(), b = UUID()
+        r.controller.startMuffle(sessionID: a)
+        r.controller.startMuffle(sessionID: b)
+        r.engine.onFailure?(a, .permission)
+        XCTAssertEqual(r.notices(), [], "no message shows for B")
+        r.controller.stopMuffle(sessionID: b)
+        XCTAssertEqual(r.engine.calls, ["engage", "engage", "release"], "B's stop still releases the engine")
     }
 
     func testTurningMuffleOffMidDictationGlidesOut() {
@@ -178,8 +190,41 @@ final class MuffleAudioControllerTests: XCTestCase {
         MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 100, fadeOutMs: 100).save(to: defaults)
         let r = rig(defaults: defaults)
         r.controller.preview()
+        XCTAssertTrue(r.controller.isPreviewing)
         r.controller.startMuffle(sessionID: UUID())
+        XCTAssertFalse(r.controller.isPreviewing)
         try await Task.sleep(nanoseconds: 1_300_000_000)
         XCTAssertEqual(r.engine.calls, ["engage", "engage"])
+    }
+
+    func testPreviewFailureClearsIsPreviewingAndCancelsPreview() async throws {
+        let defaults = freshDefaults()
+        MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 100, fadeOutMs: 100).save(to: defaults)
+        let r = rig(defaults: defaults)
+        r.controller.preview()
+        XCTAssertTrue(r.controller.isPreviewing)
+        r.engine.onFailure?(r.engine.sessions[0], .permission)
+        XCTAssertFalse(r.controller.isPreviewing)
+        XCTAssertEqual(r.notices(), [.permission])
+        // Starting a dictation right after a failed preview must not be disrupted by the cancelled preview task.
+        r.controller.startMuffle(sessionID: UUID())
+        try await Task.sleep(nanoseconds: 1_250_000_000)
+        XCTAssertEqual(r.engine.calls, ["engage", "engage"])
+    }
+
+    func testTurningMuffleOffCancelsPreviewAndClearsIsPreviewing() async throws {
+        let defaults = freshDefaults()
+        MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 100, fadeOutMs: 100).save(to: defaults)
+        let r = rig(defaults: defaults)
+        r.controller.preview()
+        XCTAssertTrue(r.controller.isPreviewing)
+        r.controller.isMuffleEnabled = false
+        XCTAssertFalse(r.controller.isPreviewing)
+        XCTAssertEqual(r.engine.calls, ["engage", "release"])
+        // Re-enabling and starting a dictation must not be ended by the cancelled preview task.
+        r.controller.isMuffleEnabled = true
+        r.controller.startMuffle(sessionID: UUID())
+        try await Task.sleep(nanoseconds: 1_250_000_000)
+        XCTAssertEqual(r.engine.calls, ["engage", "release", "engage"])
     }
 }

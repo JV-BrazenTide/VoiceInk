@@ -1,3 +1,4 @@
+import AppKit
 import Atomics
 import CoreAudio
 import Foundation
@@ -13,10 +14,10 @@ enum MuffleFailure: Error, Equatable {
 
 /// What MuffleAudioController drives; a fake stands in for it in tests.
 protocol MuffleEngine: AnyObject {
-    /// Called on the main queue.
-    var onFailure: ((MuffleFailure) -> Void)? { get set }
+    /// Called on the main queue with the engagement's session ID.
+    var onFailure: ((UUID, MuffleFailure) -> Void)? { get set }
     /// Glide in, building the tap if none is running, or reversing a fade-out on the running one.
-    func engage(tuning: MuffleTuning)
+    func engage(sessionID: UUID, tuning: MuffleTuning)
     /// Glide out, then remove the tap.
     func release()
     /// Remove the tap now, without a fade.
@@ -55,6 +56,11 @@ private final class MuffleRenderState: @unchecked Sendable {
     let muffled: ManagedAtomic<Bool>
     let progressBits: ManagedAtomic<UInt64>
     let silentFrames = ManagedAtomic<Int>(0)
+    let sawNonZeroAudio = ManagedAtomic<Bool>(false)
+    let renderCalls = ManagedAtomic<UInt64>(0)
+    private let pendingTuningAddress = ManagedAtomic<UInt>(0)
+    // Setup queue only; freed in deinit strictly after AudioDeviceStop and AudioDeviceDestroyIOProcID.
+    private var allocatedTunings: [UnsafeMutablePointer<MuffleTuning>] = []
 
     init(processor: MuffleProcessor, plan: MufflePlan) {
         self.processor = processor
@@ -63,10 +69,31 @@ private final class MuffleRenderState: @unchecked Sendable {
         progressBits = ManagedAtomic(processor.progress.bitPattern)
     }
 
+    deinit {
+        for pointer in allocatedTunings {
+            pointer.deinitialize(count: 1)
+            pointer.deallocate()
+        }
+    }
+
     var progress: Double { Double(bitPattern: progressBits.load(ordering: .relaxed)) }
 
+    /// Setup queue only: hands a new tuning to the IO proc without locks or audio-thread allocations.
+    func updateTuning(_ tuning: MuffleTuning) {
+        let pointer = UnsafeMutablePointer<MuffleTuning>.allocate(capacity: 1)
+        pointer.initialize(to: tuning.clamped)
+        allocatedTunings.append(pointer)
+        pendingTuningAddress.store(UInt(bitPattern: pointer), ordering: .releasing)
+    }
+
     func render(_ input: UnsafePointer<AudioBufferList>, _ output: UnsafeMutablePointer<AudioBufferList>) {
-        processor.muffled = muffled.load(ordering: .relaxed)
+        renderCalls.wrappingIncrement(ordering: .relaxed)
+        let wantMuffled = muffled.load(ordering: .acquiring)
+        let bits = pendingTuningAddress.exchange(0, ordering: .acquiring)
+        if bits != 0, let pointer = UnsafePointer<MuffleTuning>(bitPattern: bits) {
+            processor.updateTuning(pointer.pointee)
+        }
+        processor.muffled = wantMuffled
         let result = processor.render(
             input: MuffleAudioBuffers(UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))),
             output: MuffleAudioBuffers(UnsafeMutableAudioBufferListPointer(output)),
@@ -77,6 +104,9 @@ private final class MuffleRenderState: @unchecked Sendable {
             silentFrames.wrappingIncrement(by: result.frames, ordering: .relaxed)
         } else {
             silentFrames.store(0, ordering: .relaxed)
+            if !sawNonZeroAudio.load(ordering: .relaxed) {
+                sawNonZeroAudio.store(true, ordering: .relaxed)
+            }
         }
     }
 }
@@ -92,7 +122,7 @@ private struct MuffleAudioBuffers: MuffleBufferList {
 /// A global stereo process tap excluding VoiceInk, muted while read, and one private aggregate device holding the
 /// default output and the tap. Its IO proc reads the tap and writes the muffled copy straight to the output.
 final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
-    var onFailure: ((MuffleFailure) -> Void)?
+    var onFailure: ((UUID, MuffleFailure) -> Void)?
 
     private static let silenceWatchdogSeconds = 0.4
     private static let rebuildDebounce = 0.1
@@ -100,9 +130,11 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.jvbrazentide.voiceinklocal.muffle", qos: .userInitiated)
     private let logger = Logger(subsystem: "com.prakashjoshipax.voiceink", category: "Muffle")
+    private var sleepObserver: NSObjectProtocol?
 
     // Setup queue only.
     private var wanted = false
+    private var currentSessionID: UUID?
     private var rebuilds = 0
     private var rebuildGeneration = 0
     private var tuning = MuffleTuning.defaults
@@ -110,26 +142,70 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
 
     private final class Live {
         let ownProcess: AudioObjectID
+        let output: AudioObjectID
         var tap = AudioObjectID(kAudioObjectUnknown)
         var aggregate = AudioObjectID(kAudioObjectUnknown)
         var proc: AudioDeviceIOProcID?
+        var procStarted = false
         var state: MuffleRenderState?
         var sampleRate = 48_000.0
+        var signature = MuffleOutputSignature(
+            outputDeviceID: 0,
+            nominalSampleRate: 0,
+            outputChannelLayout: [],
+            preferredStereoLeft: nil,
+            preferredStereoRight: nil,
+            tapChannelCount: 0
+        )
+        var tuning: MuffleTuning
         var watchdogArmed = true
+        var fadeOutDeadline: TimeInterval?
+        var lastRenderCalls: UInt64 = 0
+        var lastRenderSeenAt: TimeInterval
+        var everRendered = false
         var timer: DispatchSourceTimer?
         var listeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
 
-        init(ownProcess: AudioObjectID) { self.ownProcess = ownProcess }
+        init(ownProcess: AudioObjectID, output: AudioObjectID, tuning: MuffleTuning, now: TimeInterval) {
+            self.ownProcess = ownProcess
+            self.output = output
+            self.tuning = tuning
+            self.lastRenderSeenAt = now
+        }
     }
 
-    func engage(tuning: MuffleTuning) {
+    init() {
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleWillSleep()
+        }
+    }
+
+    deinit {
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+        }
+    }
+
+    func engage(sessionID: UUID, tuning: MuffleTuning) {
         queue.async { [self] in
+            let clamped = tuning.clamped
             wanted = true
             rebuilds = 0
-            if let state = live?.state {
-                state.muffled.store(true, ordering: .relaxed)
+            currentSessionID = sessionID
+            self.tuning = clamped
+            if let live, let state = live.state, isReusable(live, state: state, now: Self.now()) {
+                live.fadeOutDeadline = nil
+                if live.tuning != clamped {
+                    live.tuning = clamped
+                    state.updateTuning(clamped)
+                }
+                state.muffled.store(true, ordering: .releasing)
             } else {
-                self.tuning = tuning
+                stopLive()
                 start(progress: 0)
             }
         }
@@ -138,7 +214,11 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
     func release() {
         queue.async { [self] in
             wanted = false
-            live?.state?.muffled.store(false, ordering: .relaxed)
+            guard let live else { return }
+            if live.fadeOutDeadline == nil {
+                live.fadeOutDeadline = MuffleFadeOut.deadline(releasedAt: Self.now(), fadeOutMs: live.tuning.fadeOutMs)
+            }
+            live.state?.muffled.store(false, ordering: .releasing)
         }
     }
 
@@ -146,6 +226,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         let done = DispatchSemaphore(value: 0)
         queue.async { [self] in
             wanted = false
+            currentSessionID = nil
             stopLive()
             done.signal()
         }
@@ -155,13 +236,45 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
 
     // MARK: - Lifecycle (setup queue)
 
+    private static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    private func handleWillSleep() {
+        queue.async { [self] in
+            wanted = false
+            stopLive()
+        }
+    }
+
+    private func recordRenderActivity(_ live: Live, state: MuffleRenderState, now: TimeInterval) {
+        let calls = state.renderCalls.load(ordering: .relaxed)
+        if calls != live.lastRenderCalls {
+            live.lastRenderCalls = calls
+            live.lastRenderSeenAt = now
+            live.everRendered = true
+        }
+    }
+
+    private func isReusable(_ live: Live, state: MuffleRenderState, now: TimeInterval) -> Bool {
+        recordRenderActivity(live, state: state, now: now)
+        if let deadline = live.fadeOutDeadline, now >= deadline { return false }
+        if MuffleFadeOut.isIOStalled(now: now, lastActivityAt: live.lastRenderSeenAt) { return false }
+        if Self.get(live.aggregate, kAudioDevicePropertyDeviceIsAlive, UInt32(0)) != 1 { return false }
+        if live.everRendered && Self.get(live.aggregate, kAudioDevicePropertyDeviceIsRunning, UInt32(0)) != 1 {
+            return false
+        }
+        return true
+    }
+
     private func start(progress: Double) {
         switch build(progress: progress) {
         case .success(let built):
             live = built
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now() + 0.025, repeating: 0.025)
-            timer.setEventHandler { [weak self] in self?.tick() }
+            timer.setEventHandler { [weak self, weak built] in
+                guard let self, let built, self.live === built else { return }
+                self.tick()
+            }
             timer.resume()
             built.timer = timer
         case .failure(let failure):
@@ -171,27 +284,39 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
 
     private func tick() {
         guard let live, let state = live.state else { return }
-        if !wanted, state.progress == 0 {
+        let now = Self.now()
+        recordRenderActivity(live, state: state, now: now)
+        if MuffleFadeOut.shouldStop(wanted: wanted, progress: state.progress, now: now, deadline: live.fadeOutDeadline) {
+            if state.progress > 0 {
+                logger.warning("Muffle: fade-out deadline reached with progress \(state.progress, privacy: .public); removing tap")
+            }
             stopLive()
             return
         }
-        if live.watchdogArmed,
-            state.silentFrames.load(ordering: .relaxed) >= Int(Self.silenceWatchdogSeconds * live.sampleRate),
-            anotherProcessIsPlaying(excluding: live.ownProcess)
-        {
-            logger.error("Muffle: the tap read only zeros for 400 ms while another app played; treating as no permission")
-            fail(.permission)
+        if live.watchdogArmed {
+            if state.sawNonZeroAudio.load(ordering: .relaxed) {
+                live.watchdogArmed = false
+            } else if state.silentFrames.load(ordering: .relaxed) >= Int(Self.silenceWatchdogSeconds * live.sampleRate),
+                anotherProcessIsPlaying(excluding: live.ownProcess)
+            {
+                logger.error("Muffle: the tap read only zeros for 400 ms while another app played; treating as no permission")
+                fail(.permission)
+            }
         }
     }
 
     private func fail(_ failure: MuffleFailure) {
+        let failedSession = currentSessionID
+        currentSessionID = nil
         wanted = false
         stopLive()
         logger.error("Muffle failed: \(String(describing: failure), privacy: .public)")
-        DispatchQueue.main.async { [weak self] in self?.onFailure?(failure) }
+        guard let failedSession else { return }
+        DispatchQueue.main.async { [weak self] in self?.onFailure?(failedSession, failure) }
     }
 
     private func stopLive() {
+        rebuildGeneration += 1
         guard let live else { return }
         self.live = nil
         destroy(live)
@@ -204,28 +329,61 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
             AudioObjectRemovePropertyListenerBlock(object, &address, queue, block)
         }
         if let proc = live.proc {
-            AudioDeviceStop(live.aggregate, proc)
+            if live.procStarted { AudioDeviceStop(live.aggregate, proc) }
             AudioDeviceDestroyIOProcID(live.aggregate, proc)
         }
         if live.aggregate != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(live.aggregate) }
         if live.tap != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(live.tap) }
     }
 
+    private func currentSignature(for live: Live) -> MuffleOutputSignature? {
+        guard let output = Self.defaultOutputDevice(),
+            let rate = Self.get(output, kAudioDevicePropertyNominalSampleRate, Float64(0)), rate > 0,
+            let tapFormat = Self.get(live.tap, kAudioTapPropertyFormat, AudioStreamBasicDescription()),
+            tapFormat.mChannelsPerFrame > 0
+        else { return nil }
+        let stereo = Self.preferredStereo(output)
+        return MuffleOutputSignature(
+            outputDeviceID: output,
+            nominalSampleRate: rate,
+            outputChannelLayout: Self.bufferChannels(output, scope: kAudioObjectPropertyScopeOutput),
+            preferredStereoLeft: stereo?.0,
+            preferredStereoRight: stereo?.1,
+            tapChannelCount: Int(tapFormat.mChannelsPerFrame)
+        )
+    }
+
     private func scheduleRebuild() {
         rebuildGeneration += 1
         let generation = rebuildGeneration
-        queue.asyncAfter(deadline: .now() + Self.rebuildDebounce) { [self] in
-            guard generation == rebuildGeneration, let current = live else { return }
-            let progress = current.state?.progress ?? 0
-            stopLive()
-            guard wanted || progress > 0 else { return }
-            guard rebuilds < Self.maxRebuilds else {
-                fail(.rebuildLimit)
+        queue.asyncAfter(deadline: .now() + Self.rebuildDebounce) { [weak self] in
+            guard let self, generation == self.rebuildGeneration, let current = self.live else { return }
+            let outputAlive = Self.get(current.output, kAudioDevicePropertyDeviceIsAlive, UInt32(0)) == 1
+            let aggregateAlive = Self.get(current.aggregate, kAudioDevicePropertyDeviceIsAlive, UInt32(0)) == 1
+            let nextSignature = self.currentSignature(for: current)
+            guard MuffleOutputSignature.needsRebuild(
+                running: current.signature,
+                current: nextSignature,
+                outputAlive: outputAlive,
+                aggregateAlive: aggregateAlive
+            ) else {
+                self.logger.notice("Muffle: skipping rebuild; output configuration unchanged")
                 return
             }
-            rebuilds += 1
-            logger.notice("Muffle: rebuilding on the new output at progress \(progress, privacy: .public)")
-            start(progress: progress)
+            guard self.wanted else {
+                self.logger.notice("Muffle: output changed during fade-out; removing tap")
+                self.stopLive()
+                return
+            }
+            let progress = current.state?.progress ?? 0
+            self.stopLive()
+            guard self.rebuilds < Self.maxRebuilds else {
+                self.fail(.rebuildLimit)
+                return
+            }
+            self.rebuilds += 1
+            self.logger.notice("Muffle: rebuilding on the new output at progress \(progress, privacy: .public)")
+            self.start(progress: progress)
         }
     }
 
@@ -243,7 +401,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
             return .failure(.setup("the output device has no UID"))
         }
 
-        let live = Live(ownProcess: ownProcess)
+        let live = Live(ownProcess: ownProcess, output: output, tuning: tuning, now: Self.now())
         func abandon(_ failure: MuffleFailure) -> Result<Live, MuffleFailure> {
             destroy(live)
             return .failure(failure)
@@ -303,16 +461,26 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         guard usedStreams.allSatisfy({ Self.isFloat32(Self.get($0, kAudioStreamPropertyVirtualFormat, AudioStreamBasicDescription())) })
         else { return abandon(.setup("not a 32-bit float stream")) }
 
+        let stereoPair = Self.preferredStereo(output)
         guard let plan = MufflePlan.make(
             tapBuffers: tapBuffers,
             outputChannels: Self.bufferChannels(aggregate, scope: kAudioObjectPropertyScopeOutput),
-            stereoPair: Self.preferredStereo(output)
+            stereoPair: stereoPair
         ) else { return abandon(.setup("no output channels")) }
 
         guard let rate = Self.get(aggregate, kAudioDevicePropertyNominalSampleRate, Float64(0)), rate > 0 else {
             return abandon(.setup("sample rate unreadable"))
         }
         live.sampleRate = rate
+        let outputRate = Self.get(output, kAudioDevicePropertyNominalSampleRate, Float64(0)) ?? rate
+        live.signature = MuffleOutputSignature(
+            outputDeviceID: output,
+            nominalSampleRate: outputRate,
+            outputChannelLayout: Self.bufferChannels(output, scope: kAudioObjectPropertyScopeOutput),
+            preferredStereoLeft: stereoPair?.0,
+            preferredStereoRight: stereoPair?.1,
+            tapChannelCount: Int(tapFormat.mChannelsPerFrame)
+        )
         let state = MuffleRenderState(
             processor: MuffleProcessor(tuning: tuning, sampleRate: rate, progress: progress, muffled: wanted),
             plan: plan
@@ -326,10 +494,18 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         }
         guard procMade == noErr, let proc else { return abandon(.setup("IO proc \(procMade)")) }
         live.proc = proc
+        if MufflePermission.preflight() == .denied { return abandon(.permission) }
         Self.useOnly(Set(tapBuffers.map(\.index)), of: inputStreams.count, proc: proc, device: aggregate)
+
+        listen(live, aggregate, kAudioDevicePropertyIOStoppedAbnormally) { [weak self] in
+            self?.logger.warning("Muffle: aggregate IO stopped abnormally; removing tap")
+            self?.stopLive()
+        }
 
         let started = AudioDeviceStart(aggregate, proc)
         guard started == noErr else { return abandon(.setup("start \(started)")) }
+        live.procStarted = true
+        live.lastRenderSeenAt = Self.now()
 
         // The question, if asked, is answered by now.
         switch MufflePermission.preflight() {
@@ -339,13 +515,23 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         }
 
         let system = AudioObjectID(kAudioObjectSystemObject)
-        listen(live, system, kAudioHardwarePropertyDefaultOutputDevice)
-        listen(live, output, kAudioDevicePropertyDeviceIsAlive)
-        listen(live, output, kAudioDevicePropertyNominalSampleRate)
-        listen(live, output, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeOutput)
-        listen(live, output, kAudioDevicePropertyStreamConfiguration, scope: kAudioObjectPropertyScopeOutput)
-        listen(live, tap, kAudioTapPropertyFormat)
-        listen(live, aggregate, kAudioDevicePropertyDeviceIsAlive)
+        listen(live, system, kAudioHardwarePropertyDefaultOutputDevice) { [weak self] in self?.scheduleRebuild() }
+        listen(live, output, kAudioDevicePropertyDeviceIsAlive) { [weak self] in
+            guard Self.get(output, kAudioDevicePropertyDeviceIsAlive, UInt32(0)) != 1 else { return }
+            self?.scheduleRebuild()
+        }
+        listen(live, output, kAudioDevicePropertyNominalSampleRate) { [weak self] in self?.scheduleRebuild() }
+        listen(live, output, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeOutput) { [weak self] in
+            self?.scheduleRebuild()
+        }
+        listen(live, output, kAudioDevicePropertyStreamConfiguration, scope: kAudioObjectPropertyScopeOutput) { [weak self] in
+            self?.scheduleRebuild()
+        }
+        listen(live, tap, kAudioTapPropertyFormat) { [weak self] in self?.scheduleRebuild() }
+        listen(live, aggregate, kAudioDevicePropertyDeviceIsAlive) { [weak self] in
+            guard Self.get(aggregate, kAudioDevicePropertyDeviceIsAlive, UInt32(0)) != 1 else { return }
+            self?.scheduleRebuild()
+        }
         logger.notice(
             "Muffle started: rate \(rate, privacy: .public), plan \(String(describing: plan), privacy: .public), watchdog \(live.watchdogArmed, privacy: .public)"
         )
@@ -354,10 +540,14 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
 
     private func listen(
         _ live: Live, _ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
-        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        handler: @escaping () -> Void
     ) {
         var address = Self.address(selector, scope: scope)
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.scheduleRebuild() }
+        let block: AudioObjectPropertyListenerBlock = { [weak self, weak live] _, _ in
+            guard let self, let live, self.live === live else { return }
+            handler()
+        }
         if AudioObjectAddPropertyListenerBlock(object, &address, queue, block) == noErr {
             live.listeners.append((object, address, block))
         }
