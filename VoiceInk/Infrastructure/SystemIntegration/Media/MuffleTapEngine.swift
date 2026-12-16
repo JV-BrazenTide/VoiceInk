@@ -163,6 +163,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         var lastRenderCalls: UInt64 = 0
         var lastRenderSeenAt: TimeInterval
         var everRendered = false
+        var ioStoppedAbnormally = false
         var timer: DispatchSourceTimer?
         var listeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
 
@@ -255,6 +256,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
     }
 
     private func isReusable(_ live: Live, state: MuffleRenderState, now: TimeInterval) -> Bool {
+        if live.ioStoppedAbnormally { return false }
         recordRenderActivity(live, state: state, now: now)
         if let deadline = live.fadeOutDeadline, now >= deadline { return false }
         if MuffleFadeOut.isIOStalled(now: now, lastActivityAt: live.lastRenderSeenAt) { return false }
@@ -353,36 +355,60 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         )
     }
 
+    private func handleAbnormalIOStop(for live: Live) {
+        switch MuffleRebuild.action(hasLive: self.live === live, wanted: wanted, abnormalStop: true) {
+        case .rebuild:
+            live.ioStoppedAbnormally = true
+            logger.warning("Muffle: aggregate IO stopped abnormally; scheduling rebuild")
+            scheduleRebuild()
+        case .remove:
+            logger.warning("Muffle: aggregate IO stopped abnormally during fade-out; removing tap")
+            stopLive()
+        case .none:
+            return
+        }
+    }
+
     private func scheduleRebuild() {
         rebuildGeneration += 1
         let generation = rebuildGeneration
         queue.asyncAfter(deadline: .now() + Self.rebuildDebounce) { [weak self] in
             guard let self, generation == self.rebuildGeneration, let current = self.live else { return }
-            let outputAlive = Self.get(current.output, kAudioDevicePropertyDeviceIsAlive, UInt32(0)) == 1
-            let aggregateAlive = Self.get(current.aggregate, kAudioDevicePropertyDeviceIsAlive, UInt32(0)) == 1
-            let nextSignature = self.currentSignature(for: current)
-            guard MuffleOutputSignature.needsRebuild(
-                running: current.signature,
-                current: nextSignature,
-                outputAlive: outputAlive,
-                aggregateAlive: aggregateAlive
-            ) else {
+            switch MuffleRebuild.action(
+                hasLive: true,
+                wanted: self.wanted,
+                abnormalStop: current.ioStoppedAbnormally,
+                signatureNeedsRebuild: {
+                    let outputAlive = Self.get(current.output, kAudioDevicePropertyDeviceIsAlive, UInt32(0)) == 1
+                    let aggregateAlive = Self.get(current.aggregate, kAudioDevicePropertyDeviceIsAlive, UInt32(0)) == 1
+                    return MuffleOutputSignature.needsRebuild(
+                        running: current.signature,
+                        current: self.currentSignature(for: current),
+                        outputAlive: outputAlive,
+                        aggregateAlive: aggregateAlive
+                    )
+                }
+            ) {
+            case .none:
                 self.logger.notice("Muffle: skipping rebuild; output configuration unchanged")
                 return
-            }
-            guard self.wanted else {
-                self.logger.notice("Muffle: output changed during fade-out; removing tap")
+            case .remove:
+                let reason = current.ioStoppedAbnormally ? "aggregate IO stopped abnormally" : "output changed"
+                self.logger.notice("Muffle: \(reason, privacy: .public) during fade-out; removing tap")
                 self.stopLive()
                 return
+            case .rebuild:
+                break
             }
             let progress = current.state?.progress ?? 0
+            let reason = current.ioStoppedAbnormally ? "after abnormal IO stop" : "on the new output"
             self.stopLive()
             guard self.rebuilds < Self.maxRebuilds else {
                 self.fail(.rebuildLimit)
                 return
             }
             self.rebuilds += 1
-            self.logger.notice("Muffle: rebuilding on the new output at progress \(progress, privacy: .public)")
+            self.logger.notice("Muffle: rebuilding \(reason, privacy: .public) at progress \(progress, privacy: .public)")
             self.start(progress: progress)
         }
     }
@@ -497,9 +523,9 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         if MufflePermission.preflight() == .denied { return abandon(.permission) }
         Self.useOnly(Set(tapBuffers.map(\.index)), of: inputStreams.count, proc: proc, device: aggregate)
 
-        listen(live, aggregate, kAudioDevicePropertyIOStoppedAbnormally) { [weak self] in
-            self?.logger.warning("Muffle: aggregate IO stopped abnormally; removing tap")
-            self?.stopLive()
+        listen(live, aggregate, kAudioDevicePropertyIOStoppedAbnormally) { [weak self, weak live] in
+            guard let self, let live else { return }
+            self.handleAbnormalIOStop(for: live)
         }
 
         let started = AudioDeviceStart(aggregate, proc)

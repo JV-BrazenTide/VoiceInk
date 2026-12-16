@@ -354,6 +354,26 @@ enum MuffleFadeOut {
     }
 }
 
+/// Action for a live tap when its IO stops abnormally or its output changes.
+enum MuffleRebuildAction: Equatable {
+    case none
+    case remove
+    case rebuild
+}
+
+/// Decides whether an abnormal IO stop or debounced output change rebuilds, removes the tap, or does nothing.
+enum MuffleRebuild {
+    static func action(
+        hasLive: Bool,
+        wanted: Bool,
+        abnormalStop: Bool,
+        signatureNeedsRebuild: () -> Bool = { false }
+    ) -> MuffleRebuildAction {
+        guard hasLive, abnormalStop || signatureNeedsRebuild() else { return .none }
+        return wanted ? .rebuild : .remove
+    }
+}
+
 /// Snapshot of the output properties a running tap depends on, used to skip no-op rebuilds.
 struct MuffleOutputSignature: Equatable {
     var outputDeviceID: UInt32

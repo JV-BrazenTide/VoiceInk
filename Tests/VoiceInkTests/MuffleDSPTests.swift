@@ -461,6 +461,75 @@ final class MuffleDSPTests: XCTestCase {
             running: running, current: differentTap, outputAlive: true, aggregateAlive: true))
     }
 
+    func testAbnormalIOStopRebuildsWhileWantedAndRemovesAfterRelease() {
+        XCTAssertEqual(MuffleRebuild.action(hasLive: true, wanted: true, abnormalStop: true), .rebuild)
+        XCTAssertEqual(MuffleRebuild.action(hasLive: true, wanted: false, abnormalStop: true), .remove)
+        XCTAssertEqual(MuffleRebuild.action(hasLive: false, wanted: true, abnormalStop: true), .none)
+        XCTAssertEqual(MuffleRebuild.action(hasLive: false, wanted: false, abnormalStop: true), .none)
+    }
+
+    func testAbnormalIOStopBypassesUnchangedOutputSignatureComparison() {
+        let running = MuffleOutputSignature(
+            outputDeviceID: 42,
+            nominalSampleRate: 48_000,
+            outputChannelLayout: [2],
+            preferredStereoLeft: 1,
+            preferredStereoRight: 2,
+            tapChannelCount: 2
+        )
+        XCTAssertFalse(MuffleOutputSignature.needsRebuild(
+            running: running, current: running, outputAlive: true, aggregateAlive: true))
+
+        var compared = false
+        let unchangedCheck: () -> Bool = {
+            compared = true
+            return MuffleOutputSignature.needsRebuild(
+                running: running, current: running, outputAlive: true, aggregateAlive: true)
+        }
+
+        // Without an abnormal stop, an unchanged signature skips rebuild whether wanted or fading out.
+        XCTAssertEqual(
+            MuffleRebuild.action(hasLive: true, wanted: true, abnormalStop: false, signatureNeedsRebuild: unchangedCheck),
+            .none
+        )
+        XCTAssertTrue(compared)
+        compared = false
+        XCTAssertEqual(
+            MuffleRebuild.action(hasLive: true, wanted: false, abnormalStop: false, signatureNeedsRebuild: unchangedCheck),
+            .none
+        )
+        XCTAssertTrue(compared)
+
+        // With an abnormal stop, the no-change comparison is bypassed: rebuild while wanted, remove after release.
+        compared = false
+        XCTAssertEqual(
+            MuffleRebuild.action(hasLive: true, wanted: true, abnormalStop: true, signatureNeedsRebuild: unchangedCheck),
+            .rebuild
+        )
+        XCTAssertFalse(compared, "abnormal stop must bypass the no-change comparison")
+        XCTAssertEqual(
+            MuffleRebuild.action(hasLive: true, wanted: false, abnormalStop: true, signatureNeedsRebuild: unchangedCheck),
+            .remove
+        )
+        XCTAssertFalse(compared, "abnormal stop after release also bypasses the no-change comparison")
+
+        // When the signature actually changed, normal rebuild/remove still applies.
+        var changed = running
+        changed.outputDeviceID = 99
+        let changedCheck: () -> Bool = {
+            MuffleOutputSignature.needsRebuild(
+                running: running, current: changed, outputAlive: true, aggregateAlive: true)
+        }
+        XCTAssertEqual(
+            MuffleRebuild.action(hasLive: true, wanted: true, abnormalStop: false, signatureNeedsRebuild: changedCheck),
+            .rebuild
+        )
+        XCTAssertEqual(
+            MuffleRebuild.action(hasLive: true, wanted: false, abnormalStop: false, signatureNeedsRebuild: changedCheck),
+            .remove
+        )
+    }
+
     // MARK: - Helpers
 
     private func run(_ processor: inout MuffleProcessor, interleavedStereo input: [Float]) -> ([Float], Bool) {
