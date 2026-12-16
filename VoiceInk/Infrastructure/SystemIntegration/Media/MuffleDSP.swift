@@ -9,7 +9,7 @@ struct MuffleTuning: Equatable {
     var fadeInMs: Double
     var fadeOutMs: Double
 
-    static let defaults = MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 320, fadeOutMs: 450)
+    static let defaults = MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 150, fadeOutMs: 450)
     static let cutoffRange: ClosedRange<Double> = 250...1000
     static let dipRange: ClosedRange<Double> = -20...0
     static let fadeRange: ClosedRange<Double> = 100...1000
@@ -25,70 +25,6 @@ struct MuffleTuning: Equatable {
             fadeInMs: clamp(fadeInMs, Self.fadeRange),
             fadeOutMs: clamp(fadeOutMs, Self.fadeRange)
         )
-    }
-}
-
-/// Hidden diagnostic probes, read on every engagement so `defaults write` takes effect without relaunching.
-struct MuffleProbes: Equatable {
-    static let noCrossfadeKey = "muffleProbeNoCrossfade"
-    static let overlapHandoverKey = "muffleProbeOverlapHandover"
-
-    static let off = MuffleProbes()
-
-    var noCrossfade: Bool
-    var overlapHandover: Bool
-
-    init(noCrossfade: Bool = false, overlapHandover: Bool = false) {
-        self.noCrossfade = noCrossfade
-        self.overlapHandover = overlapHandover
-    }
-
-    init(defaults: UserDefaults) {
-        noCrossfade = defaults.bool(forKey: Self.noCrossfadeKey)
-        overlapHandover = defaults.bool(forKey: Self.overlapHandoverKey)
-    }
-}
-
-/// Short linear output gain ramp used by Probe B (`muffleProbeOverlapHandover`) to overlap start and end handovers.
-struct MuffleHandoverRamp: Equatable {
-    static let durationSeconds = 0.015
-
-    enum Target: Equatable {
-        case full
-        case silent
-    }
-
-    let isEnabled: Bool
-    let totalSteps: Int
-    private(set) var stepIndex: Int
-    var target: Target
-
-    static let disabled = MuffleHandoverRamp(enabled: false, sampleRate: 48_000)
-
-    init(enabled: Bool, sampleRate: Double, target: Target = .full) {
-        isEnabled = enabled
-        totalSteps = max(1, Int((Self.durationSeconds * sampleRate).rounded()))
-        stepIndex = enabled ? 0 : totalSteps
-        self.target = target
-    }
-
-    var gain: Double {
-        guard isEnabled else { return 1 }
-        return Double(stepIndex) / Double(totalSteps)
-    }
-
-    var isAtFull: Bool { !isEnabled || stepIndex >= totalSteps }
-    var isAtSilence: Bool { isEnabled && stepIndex <= 0 }
-
-    mutating func step() -> Double {
-        guard isEnabled else { return 1 }
-        switch target {
-        case .full:
-            if stepIndex < totalSteps { stepIndex += 1 }
-        case .silent:
-            if stepIndex > 0 { stepIndex -= 1 }
-        }
-        return Double(stepIndex) / Double(totalSteps)
     }
 }
 
@@ -141,10 +77,7 @@ enum MuffleCurve {
 
     static func gain(eased u: Double, dipDB: Double) -> Double { pow(10, dipDB * u / 20) }
 
-    static func wet(eased u: Double, noCrossfade: Bool = false) -> Double {
-        if noCrossfade { return u > 0 ? 1 : 0 }
-        return min(1, u / crossfadeEnd)
-    }
+    static func wet(eased u: Double) -> Double { min(1, u / crossfadeEnd) }
 }
 
 /// Topology-preserving-transform state-variable low-pass (Simper), stable under per-sample cutoff changes.
@@ -265,15 +198,12 @@ struct MuffleProcessor {
     private var coefficients: MuffleSVFCoefficients
     private var gain = 1.0
     private var wet = 0.0
-    private let noCrossfade: Bool
-    private var handoverRamp: MuffleHandoverRamp
 
     init(
         tuning: MuffleTuning,
         sampleRate: Double,
         progress: Double = 0,
-        muffled: Bool = false,
-        probes: MuffleProbes = .off
+        muffled: Bool = false
     ) {
         let tuning = tuning.clamped
         envelope = MuffleEnvelope(tuning: tuning, sampleRate: sampleRate, progress: progress, muffled: muffled)
@@ -284,8 +214,6 @@ struct MuffleProcessor {
         targetClosed = closed
         targetDipDB = dipDB
         coefficients = MuffleSVFCoefficients(cutoff: open, sampleRate: sampleRate)
-        noCrossfade = probes.noCrossfade
-        handoverRamp = MuffleHandoverRamp(enabled: probes.overlapHandover, sampleRate: sampleRate)
     }
 
     var progress: Double { envelope.progress }
@@ -293,13 +221,6 @@ struct MuffleProcessor {
     var muffled: Bool {
         get { envelope.muffled }
         set { envelope.muffled = newValue }
-    }
-
-    var handoverGain: Double { handoverRamp.gain }
-
-    var handoverTarget: MuffleHandoverRamp.Target {
-        get { handoverRamp.target }
-        set { handoverRamp.target = newValue }
     }
 
     /// Updates tuning on a running processor without resetting filter state; ramps cutoff and dip over 20 ms
@@ -356,24 +277,19 @@ struct MuffleProcessor {
             coefficients = MuffleSVFCoefficients(
                 cutoff: MuffleCurve.cutoff(eased: u, open: open, closed: closed), sampleRate: sampleRate)
             gain = MuffleCurve.gain(eased: u, dipDB: dipDB)
-            wet = (noCrossfade && p > 0) ? 1 : MuffleCurve.wet(eased: u, noCrossfade: noCrossfade)
+            wet = MuffleCurve.wet(eased: u)
         }
         // The filters run even when bypassed, so their state is warm when the fade starts.
         let fl = left.process(Double(l), coefficients)
         let fr = right.process(Double(r), coefficients)
-        let outL: Float
-        let outR: Float
         if p == 0 {
-            outL = l
-            outR = r
-        } else {
-            let dry = 1 - wet
-            outL = Float(gain * (Double(l) * dry + fl * wet))
-            outR = Float(gain * (Double(r) * dry + fr * wet))
+            return (l, r)
         }
-        guard handoverRamp.isEnabled else { return (outL, outR) }
-        let h = Float(handoverRamp.step())
-        return (outL * h, outR * h)
+        let dry = 1 - wet
+        return (
+            Float(gain * (Double(l) * dry + fl * wet)),
+            Float(gain * (Double(r) * dry + fr * wet))
+        )
     }
 
     /// Zeroes every output buffer, then writes the processed tap into the plan's slots.
@@ -427,44 +343,72 @@ struct MuffleProcessor {
 
 // MARK: - Engine lifecycle rules (no Core Audio)
 
-/// Fade-out deadline and IO-stall decisions for tearing down a tap when its IO proc stops being called.
-enum MuffleFadeOut {
+/// Glide-completion teardown rules when Muffle is turned off during a fade.
+enum MuffleDisconnect {
     static let marginSeconds = 0.5
-    static let ioStallSeconds = 0.25
 
-    static func deadline(releasedAt: TimeInterval, fadeOutMs: Double) -> TimeInterval {
-        releasedAt + max(0, fadeOutMs) / 1000 + marginSeconds
+    static func deadline(requestedAt: TimeInterval, fadeOutMs: Double) -> TimeInterval {
+        requestedAt + max(0, fadeOutMs) / 1000 + marginSeconds
     }
 
-    static func shouldStop(wanted: Bool, progress: Double, now: TimeInterval, deadline: TimeInterval?) -> Bool {
-        guard !wanted else { return false }
-        if progress <= 0 { return true }
+    static func shouldStop(progress: Double, now: TimeInterval, deadline: TimeInterval?, ioStalled: Bool) -> Bool {
+        if progress <= 0 || ioStalled { return true }
         if let deadline, now >= deadline { return true }
         return false
     }
-
-    static func isIOStalled(now: TimeInterval, lastActivityAt: TimeInterval) -> Bool {
-        now - lastActivityAt >= ioStallSeconds
-    }
 }
 
-/// Action for a live tap when its IO stops abnormally or its output changes.
+/// Action for a live connection when its IO stops/stalls or its output changes.
 enum MuffleRebuildAction: Equatable {
     case none
     case remove
     case rebuild
 }
 
-/// Decides whether an abnormal IO stop or debounced output change rebuilds, removes the tap, or does nothing.
+/// Decides whether an abnormal IO stop, stalled IO proc, or debounced output change rebuilds, removes, or skips.
 enum MuffleRebuild {
+    static let ioStallSeconds = 0.5
+
+    static func isIOStalled(now: TimeInterval, lastActivityAt: TimeInterval) -> Bool {
+        now - lastActivityAt >= ioStallSeconds
+    }
+
     static func action(
         hasLive: Bool,
-        wanted: Bool,
-        abnormalStop: Bool,
+        stayConnected: Bool,
+        forcedRebuild: Bool,
         signatureNeedsRebuild: () -> Bool = { false }
     ) -> MuffleRebuildAction {
-        guard hasLive, abnormalStop || signatureNeedsRebuild() else { return .none }
-        return wanted ? .rebuild : .remove
+        guard hasLive, forcedRebuild || signatureNeedsRebuild() else { return .none }
+        return stayConnected ? .rebuild : .remove
+    }
+}
+
+/// Sliding-window rebuild cap: allows at most `limit` rebuilds within `windowSeconds`.
+struct MuffleRebuildWindow: Equatable {
+    static let defaultLimit = 3
+    static let defaultWindowSeconds: TimeInterval = 60
+
+    let limit: Int
+    let windowSeconds: TimeInterval
+    private(set) var timestamps: [TimeInterval] = []
+
+    init(limit: Int = defaultLimit, windowSeconds: TimeInterval = defaultWindowSeconds) {
+        self.limit = limit
+        self.windowSeconds = windowSeconds
+    }
+
+    /// Prunes rebuilds at or older than `now - windowSeconds`, then records `now` if under `limit`.
+    mutating func recordRebuild(at now: TimeInterval) -> Bool {
+        let cutoff = now - windowSeconds
+        timestamps.removeAll { $0 <= cutoff }
+        guard timestamps.count < limit else { return false }
+        timestamps.append(now)
+        return true
+    }
+
+    mutating func reset() {
+        timestamps.removeAll()
     }
 }
 

@@ -3,7 +3,8 @@ import Combine
 import Foundation
 
 /// Muffle Audio While Recording. Mute and Pause are watched, not edited: turning Muffle on turns them off, and
-/// turning either on turns Muffle off.
+/// turning either on turns Muffle off. While Muffle is on, the engine stays connected passing audio through untouched;
+/// dictations and Test only move the muffled target.
 @MainActor
 final class MuffleAudioController: ObservableObject {
     static let shared = MuffleAudioController(
@@ -20,7 +21,8 @@ final class MuffleAudioController: ObservableObject {
             ),
         ],
         resumeDelay: { MediaController.shared.audioResumptionDelay },
-        notify: MuffleAudioController.showNotification
+        notify: MuffleAudioController.showNotification,
+        connectOnLaunch: ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
     )
 
     static let enabledKey = "isMuffleAudioEnabled"
@@ -38,13 +40,22 @@ final class MuffleAudioController: ObservableObject {
             defaults.set(isMuffleEnabled, forKey: Self.enabledKey)
             if isMuffleEnabled {
                 siblings.forEach { $0.turnOff() }
+                if !isConnected {
+                    connect(sessionID: UUID(), reason: "enabled")
+                }
             } else {
                 cancelPreview()
                 releaseTask?.cancel()
                 releaseTask = nil
-                if activeSession != nil {
-                    activeSession = nil
-                    engine.release()
+                let wasMuffled = activeSession != nil
+                activeSession = nil
+                connectionSessionID = nil
+                if isConnected {
+                    isConnected = false
+                    if wasMuffled {
+                        engine.setMuffled(false, tuning: tuning)
+                    }
+                    engine.disconnect(afterGlide: true, reason: "disabled")
                 }
             }
         }
@@ -62,8 +73,9 @@ final class MuffleAudioController: ObservableObject {
     private let resumeDelay: () -> Double
     private let notify: (MuffleFailure) -> Void
     private var cancellables: Set<AnyCancellable> = []
+    private var isConnected = false
+    private var connectionSessionID: UUID?
     private var activeSession: UUID?
-    private var engagedSession: UUID?
     private var notifiedSession: UUID?
     private var releaseTask: Task<Void, Never>?
     private var previewTask: Task<Void, Never>?
@@ -73,7 +85,10 @@ final class MuffleAudioController: ObservableObject {
         defaults: UserDefaults,
         siblings: [Sibling],
         resumeDelay: @escaping () -> Double,
-        notify: @escaping (MuffleFailure) -> Void
+        notify: @escaping (MuffleFailure) -> Void,
+        willSleep: AnyPublisher<Void, Never>? = nil,
+        didWake: AnyPublisher<Void, Never>? = nil,
+        connectOnLaunch: Bool = true
     ) {
         self.engine = engine
         self.defaults = defaults
@@ -89,14 +104,24 @@ final class MuffleAudioController: ObservableObject {
             sibling.isOn.dropFirst().filter { $0 }.sink { [weak self] _ in self?.isMuffleEnabled = false }
                 .store(in: &cancellables)
         }
-        NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
-            .sink { [weak self] _ in self?.engine.shutDown() }
+        (willSleep ?? Self.workspaceNotification(NSWorkspace.willSleepNotification))
+            .sink { [weak self] in self?.handleWillSleep() }
             .store(in: &cancellables)
+        (didWake ?? Self.workspaceNotification(NSWorkspace.didWakeNotification))
+            .sink { [weak self] in self?.handleDidWake() }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in self?.handleWillTerminate() }
+            .store(in: &cancellables)
+
+        if connectOnLaunch && isMuffleEnabled {
+            connect(sessionID: UUID(), reason: "launch")
+        }
     }
 
     func startMuffle(sessionID: UUID) {
         guard isMuffleEnabled else { return }
-        engage(sessionID)
+        engage(sessionID, reason: "dictation")
     }
 
     func stopMuffle(sessionID: UUID?) {
@@ -120,7 +145,7 @@ final class MuffleAudioController: ObservableObject {
         let sessionID = UUID()
         cancelPreview()
         isPreviewing = true
-        engage(sessionID, forPreview: true)
+        engage(sessionID, forPreview: true, reason: "test")
         guard activeSession == sessionID else { return }
         let tuning = tuning
         previewTask = Task { [weak self] in
@@ -138,13 +163,22 @@ final class MuffleAudioController: ObservableObject {
         tuning = .defaults
     }
 
-    private func engage(_ sessionID: UUID, forPreview: Bool = false) {
+    private func connect(sessionID: UUID, reason: String) {
+        isConnected = true
+        connectionSessionID = sessionID
+        engine.connect(sessionID: sessionID, tuning: tuning, reason: reason)
+    }
+
+    private func engage(_ sessionID: UUID, forPreview: Bool = false, reason: String) {
         if !forPreview { cancelPreview() }
         releaseTask?.cancel()
         releaseTask = nil
         activeSession = sessionID
-        engagedSession = sessionID
-        engine.engage(sessionID: sessionID, tuning: tuning)
+        if !isConnected {
+            connect(sessionID: sessionID, reason: reason)
+            guard isConnected, activeSession == sessionID else { return }
+        }
+        engine.setMuffled(true, tuning: tuning)
     }
 
     private func cancelPreview() {
@@ -156,18 +190,54 @@ final class MuffleAudioController: ObservableObject {
     private func finish(_ sessionID: UUID) {
         guard activeSession == sessionID else { return }
         activeSession = nil
-        engine.release()
+        guard isConnected else { return }
+        engine.setMuffled(false, tuning: tuning)
+    }
+
+    private func handleWillSleep() {
+        cancelPreview()
+        releaseTask?.cancel()
+        releaseTask = nil
+        activeSession = nil
+        connectionSessionID = nil
+        guard isConnected else { return }
+        isConnected = false
+        engine.disconnect(afterGlide: false, reason: "sleep")
+    }
+
+    private func handleDidWake() {
+        guard isMuffleEnabled, !isConnected else { return }
+        connect(sessionID: UUID(), reason: "wake")
+    }
+
+    private func handleWillTerminate() {
+        cancelPreview()
+        releaseTask?.cancel()
+        releaseTask = nil
+        activeSession = nil
+        connectionSessionID = nil
+        isConnected = false
+        engine.shutDown()
     }
 
     private func engineFailed(_ sessionID: UUID, _ failure: MuffleFailure) {
-        guard sessionID == engagedSession else { return }
+        guard sessionID == connectionSessionID else { return }
+        isConnected = false
+        connectionSessionID = nil
         releaseTask?.cancel()
         releaseTask = nil
-        if activeSession == sessionID { activeSession = nil }
+        activeSession = nil
         cancelPreview()
         guard notifiedSession != sessionID else { return }
         notifiedSession = sessionID
         notify(failure)
+    }
+
+    private static func workspaceNotification(_ name: Notification.Name) -> AnyPublisher<Void, Never> {
+        NSWorkspace.shared.notificationCenter.publisher(for: name)
+            .map { _ in () }
+            .receive(on: DispatchQueue.main)
+            .eraseToAnyPublisher()
     }
 
     private static func showNotification(_ failure: MuffleFailure) {

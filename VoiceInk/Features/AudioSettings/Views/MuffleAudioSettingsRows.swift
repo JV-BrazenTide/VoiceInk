@@ -2,8 +2,16 @@ import SwiftUI
 
 /// Muffle's rows in Recording Behavior: the toggle with its Test button, and the tuning sliders.
 struct MuffleAudioSettingsRows: View {
-    @ObservedObject private var muffle = MuffleAudioController.shared
+    @ObservedObject var muffle: MuffleAudioController
     @State private var isAdjusting = false
+
+    init(muffle: MuffleAudioController = .shared) {
+        self.muffle = muffle
+    }
+
+    var isMuffleEnabledBinding: Binding<Bool> {
+        $muffle.isMuffleEnabled
+    }
 
     var body: some View {
         LabeledContent("Muffle Audio While Recording") {

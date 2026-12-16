@@ -107,6 +107,7 @@ struct MenuBarView: View {
                         .font(.caption)
                 }
             }
+            MuffleMenuBarItem()
 
             Divider()
 

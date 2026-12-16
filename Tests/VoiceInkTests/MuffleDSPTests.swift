@@ -5,7 +5,8 @@ final class MuffleDSPTests: XCTestCase {
     // MARK: - Envelope and curve
 
     func testFadesTakeTheirDurationsAndStayInBounds() {
-        for rate in [44_100.0, 48_000.0] {
+        XCTAssertEqual(MuffleTuning.defaults, MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 150, fadeOutMs: 450))
+        for (rate, expectedIn, expectedOut) in [(44_100.0, 6_615.0, 19_845.0), (48_000.0, 7_200.0, 21_600.0)] {
             var envelope = MuffleEnvelope(tuning: .defaults, sampleRate: rate, muffled: true)
             var previous = 0.0
             var steps = 0
@@ -16,7 +17,7 @@ final class MuffleDSPTests: XCTestCase {
                 previous = p
                 steps += 1
             }
-            XCTAssertEqual(Double(steps), (0.320 * rate).rounded(), accuracy: 1, "fade in at \(rate)")
+            XCTAssertEqual(Double(steps), expectedIn, accuracy: 1, "fade in at \(rate)")
             XCTAssertEqual(envelope.step(), 1, "holds at 1")
 
             envelope.muffled = false
@@ -28,7 +29,7 @@ final class MuffleDSPTests: XCTestCase {
                 previous = p
                 steps += 1
             }
-            XCTAssertEqual(Double(steps), (0.450 * rate).rounded(), accuracy: 1, "fade out at \(rate)")
+            XCTAssertEqual(Double(steps), expectedOut, accuracy: 1, "fade out at \(rate)")
             XCTAssertEqual(envelope.step(), 0, "holds at 0")
         }
     }
@@ -64,7 +65,7 @@ final class MuffleDSPTests: XCTestCase {
 
     func testMidFadeReversalsAreContinuous() {
         let rate = 48_000.0
-        let inStep = 1 / (0.320 * rate)
+        let inStep = 1 / (0.150 * rate)
         let outStep = 1 / (0.450 * rate)
         for stopAt in [0.25, 0.50, 0.75] {
             var processor = MuffleProcessor(tuning: .defaults, sampleRate: rate, muffled: true)
@@ -103,7 +104,7 @@ final class MuffleDSPTests: XCTestCase {
         processor.muffled = true
         _ = processor.next(0, 0)
         XCTAssertGreaterThan(processor.progress, low)
-        XCTAssertEqual(processor.progress - low, 1 / (0.320 * 48_000), accuracy: 1e-12)
+        XCTAssertEqual(processor.progress - low, 1 / (0.150 * 48_000), accuracy: 1e-12)
     }
 
     // MARK: - Filter
@@ -401,19 +402,20 @@ final class MuffleDSPTests: XCTestCase {
         XCTAssertEqual(idle.cutoffAndGain.gain, 1.0, accuracy: 1e-6)
     }
 
-    func testFadeOutDeadlineAndStallDecisions() {
-        let deadline = MuffleFadeOut.deadline(releasedAt: 100.0, fadeOutMs: 450)
+    func testDisconnectAfterGlideAndIOStallDecisions() {
+        let deadline = MuffleDisconnect.deadline(requestedAt: 100.0, fadeOutMs: 450)
         XCTAssertEqual(deadline, 100.95, accuracy: 1e-12)
 
-        XCTAssertFalse(MuffleFadeOut.shouldStop(wanted: true, progress: 0, now: 200, deadline: deadline))
-        XCTAssertTrue(MuffleFadeOut.shouldStop(wanted: false, progress: 0, now: 100.1, deadline: deadline))
-        XCTAssertFalse(MuffleFadeOut.shouldStop(wanted: false, progress: 0.4, now: 100.94, deadline: deadline))
-        XCTAssertTrue(MuffleFadeOut.shouldStop(wanted: false, progress: 0.4, now: 100.95, deadline: deadline))
-        XCTAssertTrue(MuffleFadeOut.shouldStop(wanted: false, progress: 0.4, now: 105.0, deadline: deadline))
-        XCTAssertFalse(MuffleFadeOut.shouldStop(wanted: false, progress: 0.4, now: 105.0, deadline: nil))
+        XCTAssertTrue(MuffleDisconnect.shouldStop(progress: 0, now: 100.0, deadline: deadline, ioStalled: false))
+        XCTAssertFalse(MuffleDisconnect.shouldStop(progress: 0.4, now: 100.94, deadline: deadline, ioStalled: false))
+        XCTAssertTrue(MuffleDisconnect.shouldStop(progress: 0.4, now: 100.95, deadline: deadline, ioStalled: false))
+        XCTAssertTrue(MuffleDisconnect.shouldStop(progress: 0.4, now: 105.0, deadline: deadline, ioStalled: false))
+        XCTAssertTrue(MuffleDisconnect.shouldStop(progress: 0.4, now: 100.1, deadline: deadline, ioStalled: true))
+        XCTAssertFalse(MuffleDisconnect.shouldStop(progress: 0.4, now: 105.0, deadline: nil, ioStalled: false))
 
-        XCTAssertFalse(MuffleFadeOut.isIOStalled(now: 100.24, lastActivityAt: 100.0))
-        XCTAssertTrue(MuffleFadeOut.isIOStalled(now: 100.25, lastActivityAt: 100.0))
+        XCTAssertEqual(MuffleRebuild.ioStallSeconds, 0.5)
+        XCTAssertFalse(MuffleRebuild.isIOStalled(now: 100.49, lastActivityAt: 100.0))
+        XCTAssertTrue(MuffleRebuild.isIOStalled(now: 100.50, lastActivityAt: 100.0))
     }
 
     func testOutputSignatureNeedsRebuildOnlyWhenSomethingChanged() {
@@ -461,14 +463,14 @@ final class MuffleDSPTests: XCTestCase {
             running: running, current: differentTap, outputAlive: true, aggregateAlive: true))
     }
 
-    func testAbnormalIOStopRebuildsWhileWantedAndRemovesAfterRelease() {
-        XCTAssertEqual(MuffleRebuild.action(hasLive: true, wanted: true, abnormalStop: true), .rebuild)
-        XCTAssertEqual(MuffleRebuild.action(hasLive: true, wanted: false, abnormalStop: true), .remove)
-        XCTAssertEqual(MuffleRebuild.action(hasLive: false, wanted: true, abnormalStop: true), .none)
-        XCTAssertEqual(MuffleRebuild.action(hasLive: false, wanted: false, abnormalStop: true), .none)
+    func testForcedRebuildRebuildsWhileStayConnectedAndRemovesWhenDisconnecting() {
+        XCTAssertEqual(MuffleRebuild.action(hasLive: true, stayConnected: true, forcedRebuild: true), .rebuild)
+        XCTAssertEqual(MuffleRebuild.action(hasLive: true, stayConnected: false, forcedRebuild: true), .remove)
+        XCTAssertEqual(MuffleRebuild.action(hasLive: false, stayConnected: true, forcedRebuild: true), .none)
+        XCTAssertEqual(MuffleRebuild.action(hasLive: false, stayConnected: false, forcedRebuild: true), .none)
     }
 
-    func testAbnormalIOStopBypassesUnchangedOutputSignatureComparison() {
+    func testForcedRebuildBypassesUnchangedOutputSignatureComparison() {
         let running = MuffleOutputSignature(
             outputDeviceID: 42,
             nominalSampleRate: 48_000,
@@ -487,33 +489,33 @@ final class MuffleDSPTests: XCTestCase {
                 running: running, current: running, outputAlive: true, aggregateAlive: true)
         }
 
-        // Without an abnormal stop, an unchanged signature skips rebuild whether wanted or fading out.
+        // Without an abnormal stop or IO stall, an unchanged signature skips rebuild.
         XCTAssertEqual(
-            MuffleRebuild.action(hasLive: true, wanted: true, abnormalStop: false, signatureNeedsRebuild: unchangedCheck),
+            MuffleRebuild.action(hasLive: true, stayConnected: true, forcedRebuild: false, signatureNeedsRebuild: unchangedCheck),
             .none
         )
         XCTAssertTrue(compared)
         compared = false
         XCTAssertEqual(
-            MuffleRebuild.action(hasLive: true, wanted: false, abnormalStop: false, signatureNeedsRebuild: unchangedCheck),
+            MuffleRebuild.action(hasLive: true, stayConnected: false, forcedRebuild: false, signatureNeedsRebuild: unchangedCheck),
             .none
         )
         XCTAssertTrue(compared)
 
-        // With an abnormal stop, the no-change comparison is bypassed: rebuild while wanted, remove after release.
+        // With an abnormal stop or IO stall, the no-change comparison is bypassed.
         compared = false
         XCTAssertEqual(
-            MuffleRebuild.action(hasLive: true, wanted: true, abnormalStop: true, signatureNeedsRebuild: unchangedCheck),
+            MuffleRebuild.action(hasLive: true, stayConnected: true, forcedRebuild: true, signatureNeedsRebuild: unchangedCheck),
             .rebuild
         )
-        XCTAssertFalse(compared, "abnormal stop must bypass the no-change comparison")
+        XCTAssertFalse(compared, "forced rebuild must bypass the no-change comparison")
         XCTAssertEqual(
-            MuffleRebuild.action(hasLive: true, wanted: false, abnormalStop: true, signatureNeedsRebuild: unchangedCheck),
+            MuffleRebuild.action(hasLive: true, stayConnected: false, forcedRebuild: true, signatureNeedsRebuild: unchangedCheck),
             .remove
         )
-        XCTAssertFalse(compared, "abnormal stop after release also bypasses the no-change comparison")
+        XCTAssertFalse(compared, "forced rebuild while disconnecting also bypasses the no-change comparison")
 
-        // When the signature actually changed, normal rebuild/remove still applies.
+        // When the signature actually changed, rebuild while connected and remove while disconnecting.
         var changed = running
         changed.outputDeviceID = 99
         let changedCheck: () -> Bool = {
@@ -521,146 +523,45 @@ final class MuffleDSPTests: XCTestCase {
                 running: running, current: changed, outputAlive: true, aggregateAlive: true)
         }
         XCTAssertEqual(
-            MuffleRebuild.action(hasLive: true, wanted: true, abnormalStop: false, signatureNeedsRebuild: changedCheck),
+            MuffleRebuild.action(hasLive: true, stayConnected: true, forcedRebuild: false, signatureNeedsRebuild: changedCheck),
             .rebuild
         )
         XCTAssertEqual(
-            MuffleRebuild.action(hasLive: true, wanted: false, abnormalStop: false, signatureNeedsRebuild: changedCheck),
+            MuffleRebuild.action(hasLive: true, stayConnected: false, forcedRebuild: false, signatureNeedsRebuild: changedCheck),
             .remove
         )
     }
 
-    // MARK: - Diagnostic probes (P1216-6)
+    func testRebuildCapAllowsThreeWithinSixtySecondsAndResets() {
+        var window = MuffleRebuildWindow()
+        XCTAssertEqual(window.limit, 3)
+        XCTAssertEqual(window.windowSeconds, 60)
 
-    func testProbeANoCrossfadeWetValueAndProcessorOutput() {
-        XCTAssertEqual(MuffleCurve.wet(eased: 0, noCrossfade: false), 0)
-        XCTAssertEqual(MuffleCurve.wet(eased: 0.04, noCrossfade: false), 0.5, accuracy: 1e-12)
-        XCTAssertEqual(MuffleCurve.wet(eased: 0.08, noCrossfade: false), 1)
+        XCTAssertTrue(window.recordRebuild(at: 10.0))
+        XCTAssertTrue(window.recordRebuild(at: 25.0))
+        XCTAssertTrue(window.recordRebuild(at: 40.0))
+        XCTAssertEqual(window.timestamps, [10.0, 25.0, 40.0])
 
-        XCTAssertEqual(MuffleCurve.wet(eased: 0, noCrossfade: true), 0)
-        XCTAssertEqual(MuffleCurve.wet(eased: 1e-6, noCrossfade: true), 1)
-        XCTAssertEqual(MuffleCurve.wet(eased: 0.04, noCrossfade: true), 1)
-        XCTAssertEqual(MuffleCurve.wet(eased: 0.08, noCrossfade: true), 1)
-        XCTAssertEqual(MuffleCurve.wet(eased: 0.5, noCrossfade: true), 1)
+        // 4th rebuild within 60 seconds of the 1st (at t = 69.9, cutoff = 9.9) is rejected.
+        XCTAssertFalse(window.recordRebuild(at: 69.9))
+        XCTAssertEqual(window.timestamps, [10.0, 25.0, 40.0])
 
-        // At progress 0, Probe A still passes input bit-exact dry.
-        let rate = 48_000.0
-        var probeA = MuffleProcessor(
-            tuning: .defaults, sampleRate: rate, progress: 0, muffled: false,
-            probes: MuffleProbes(noCrossfade: true)
-        )
-        let (dryL, dryR) = probeA.next(0.75, -0.25)
-        XCTAssertEqual(dryL.bitPattern, Float(0.75).bitPattern)
-        XCTAssertEqual(dryR.bitPattern, Float(-0.25).bitPattern)
+        // Exactly 60 seconds after the 1st rebuild (t = 70.0), the 1st expires and a new rebuild is allowed.
+        XCTAssertTrue(window.recordRebuild(at: 70.0))
+        XCTAssertEqual(window.timestamps, [25.0, 40.0, 70.0])
 
-        // On the very first sample above progress 0 (far below crossfadeEnd 0.08), Probe A outputs 100% filtered.
-        var filterRef = MuffleLowPass()
-        let open = MuffleCurve.openCutoff(sampleRate: rate)
-        let closed = MuffleCurve.closedCutoff(MuffleTuning.defaults.cutoffHz, sampleRate: rate)
-        _ = filterRef.process(0.75, MuffleSVFCoefficients(cutoff: open, sampleRate: rate))
+        // Another rebuild before t = 85.0 is rejected, and at t = 85.0 is allowed again.
+        XCTAssertFalse(window.recordRebuild(at: 84.9))
+        XCTAssertTrue(window.recordRebuild(at: 85.0))
+        XCTAssertEqual(window.timestamps, [40.0, 70.0, 85.0])
 
-        probeA.muffled = true
-        let (outL, _) = probeA.next(-0.5, 0.25)
-        let u = MuffleCurve.eased(probeA.progress)
-        XCTAssertLessThan(u, MuffleCurve.crossfadeEnd)
-        let coeffs = MuffleSVFCoefficients(cutoff: MuffleCurve.cutoff(eased: u, open: open, closed: closed), sampleRate: rate)
-        let expectedFiltered = Float(MuffleCurve.gain(eased: u, dipDB: MuffleTuning.defaults.dipDB) * filterRef.process(-0.5, coeffs))
-        XCTAssertEqual(outL.bitPattern, expectedFiltered.bitPattern)
-
-        // With both probes off, output is bit-for-bit identical to default MuffleProcessor across fade-in and fade-out.
-        var baseline = MuffleProcessor(tuning: .defaults, sampleRate: rate, muffled: true)
-        var probesOff = MuffleProcessor(tuning: .defaults, sampleRate: rate, muffled: true, probes: .off)
-        var random = SeededRandom(seed: 42)
-        for sample in 0..<24_000 {
-            if sample == 16_000 {
-                baseline.muffled = false
-                probesOff.muffled = false
-            }
-            let l = random.nextSample()
-            let r = random.nextSample()
-            let a = baseline.next(l, r)
-            let b = probesOff.next(l, r)
-            XCTAssertEqual(a.0.bitPattern, b.0.bitPattern)
-            XCTAssertEqual(a.1.bitPattern, b.1.bitPattern)
-        }
-    }
-
-    func testProbeBHandoverRampMathAndProcessorGating() {
-        var disabled = MuffleHandoverRamp.disabled
-        XCTAssertFalse(disabled.isEnabled)
-        XCTAssertEqual(disabled.gain, 1)
-        XCTAssertTrue(disabled.isAtFull)
-        XCTAssertFalse(disabled.isAtSilence)
-        disabled.target = .silent
-        XCTAssertEqual(disabled.step(), 1)
-
-        for rate in [44_100.0, 48_000.0] {
-            var ramp = MuffleHandoverRamp(enabled: true, sampleRate: rate)
-            XCTAssertTrue(ramp.isEnabled)
-            XCTAssertEqual(ramp.gain, 0)
-            XCTAssertFalse(ramp.isAtFull)
-            XCTAssertTrue(ramp.isAtSilence)
-
-            var previous = 0.0
-            var steps = 0
-            while !ramp.isAtFull {
-                let g = ramp.step()
-                XCTAssertGreaterThan(g, previous)
-                XCTAssertLessThanOrEqual(g, 1)
-                previous = g
-                steps += 1
-            }
-            XCTAssertEqual(Double(steps), (MuffleHandoverRamp.durationSeconds * rate).rounded(), accuracy: 1, "fade in at \(rate)")
-            XCTAssertEqual(ramp.step(), 1, "holds at 1")
-
-            ramp.target = .silent
-            steps = 0
-            while !ramp.isAtSilence {
-                let g = ramp.step()
-                XCTAssertLessThan(g, previous)
-                XCTAssertGreaterThanOrEqual(g, 0)
-                previous = g
-                steps += 1
-            }
-            XCTAssertEqual(Double(steps), (MuffleHandoverRamp.durationSeconds * rate).rounded(), accuracy: 1, "fade out at \(rate)")
-            XCTAssertEqual(ramp.step(), 0, "holds at 0")
-        }
-
-        // Mid-ramp reversal from half gain smoothly ramps back to silence.
-        var reverseRamp = MuffleHandoverRamp(enabled: true, sampleRate: 48_000)
-        for _ in 0..<360 { _ = reverseRamp.step() }
-        XCTAssertEqual(reverseRamp.gain, 0.5, accuracy: 1e-9)
-        reverseRamp.target = .silent
-        var reverseSteps = 0
-        while !reverseRamp.isAtSilence {
-            _ = reverseRamp.step()
-            reverseSteps += 1
-        }
-        XCTAssertEqual(reverseSteps, 360)
-
-        // End-to-end in MuffleProcessor: starts from near silence, reaches full after 15 ms, and fades dry signal at progress 0 to exact zero.
-        let rate = 48_000.0
-        var processor = MuffleProcessor(
-            tuning: .defaults, sampleRate: rate, progress: 0, muffled: false,
-            probes: MuffleProbes(overlapHandover: true)
-        )
-        let first = processor.next(1.0, -1.0)
-        XCTAssertEqual(Double(first.0), 1.0 / 720.0, accuracy: 1e-5)
-        XCTAssertEqual(Double(first.1), -1.0 / 720.0, accuracy: 1e-5)
-        for _ in 1..<720 { _ = processor.next(1.0, -1.0) }
-        XCTAssertEqual(processor.handoverGain, 1.0, accuracy: 1e-12)
-        let full = processor.next(0.5, -0.25)
-        XCTAssertEqual(full.0, 0.5, accuracy: 1e-6)
-        XCTAssertEqual(full.1, -0.25, accuracy: 1e-6)
-
-        // At progress == 0 (end of muffle fade-out), switching handoverTarget to .silent must still fade output to 0.
-        XCTAssertEqual(processor.progress, 0)
-        processor.handoverTarget = .silent
-        var last = (Float(1), Float(1))
-        for _ in 0..<720 { last = processor.next(0.5, -0.25) }
-        XCTAssertEqual(processor.handoverGain, 0)
-        XCTAssertEqual(last.0, 0)
-        XCTAssertEqual(last.1, 0)
+        // Reset (e.g., on the next dictation, Test, or Muffle toggle) restores the full 3-rebuild budget.
+        window.reset()
+        XCTAssertEqual(window.timestamps, [])
+        XCTAssertTrue(window.recordRebuild(at: 85.1))
+        XCTAssertTrue(window.recordRebuild(at: 85.2))
+        XCTAssertTrue(window.recordRebuild(at: 85.3))
+        XCTAssertFalse(window.recordRebuild(at: 85.4))
     }
 
     // MARK: - Helpers

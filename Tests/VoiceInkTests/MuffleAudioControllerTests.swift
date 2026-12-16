@@ -7,17 +7,36 @@ final class MuffleAudioControllerTests: XCTestCase {
     private static let suiteName = "MuffleAudioControllerTests"
 
     private final class FakeEngine: MuffleEngine {
+        enum Event: Equatable {
+            case connect(reason: String)
+            case setMuffled(Bool)
+            case disconnect(afterGlide: Bool, reason: String)
+            case shutDown
+        }
+
         var onFailure: ((UUID, MuffleFailure) -> Void)?
-        var calls: [String] = []
-        var sessions: [UUID] = []
+        var events: [Event] = []
+        var connectionSessions: [UUID] = []
         var tunings: [MuffleTuning] = []
-        func engage(sessionID: UUID, tuning: MuffleTuning) {
-            calls.append("engage")
-            sessions.append(sessionID)
+
+        func connect(sessionID: UUID, tuning: MuffleTuning, reason: String) {
+            events.append(.connect(reason: reason))
+            connectionSessions.append(sessionID)
             tunings.append(tuning)
         }
-        func release() { calls.append("release") }
-        func shutDown() { calls.append("shutDown") }
+
+        func setMuffled(_ muffled: Bool, tuning: MuffleTuning) {
+            events.append(.setMuffled(muffled))
+            tunings.append(tuning)
+        }
+
+        func disconnect(afterGlide: Bool, reason: String) {
+            events.append(.disconnect(afterGlide: afterGlide, reason: reason))
+        }
+
+        func shutDown() {
+            events.append(.shutDown)
+        }
     }
 
     private struct Rig {
@@ -25,6 +44,8 @@ final class MuffleAudioControllerTests: XCTestCase {
         let engine: FakeEngine
         let mute: CurrentValueSubject<Bool, Never>
         let pause: CurrentValueSubject<Bool, Never>
+        let willSleep: PassthroughSubject<Void, Never>
+        let didWake: PassthroughSubject<Void, Never>
         let notices: () -> [MuffleFailure]
     }
 
@@ -48,6 +69,8 @@ final class MuffleAudioControllerTests: XCTestCase {
         let engine = FakeEngine()
         let muteSubject = CurrentValueSubject<Bool, Never>(mute)
         let pauseSubject = CurrentValueSubject<Bool, Never>(pause)
+        let sleepSubject = PassthroughSubject<Void, Never>()
+        let wakeSubject = PassthroughSubject<Void, Never>()
         var notices: [MuffleFailure] = []
         let controller = MuffleAudioController(
             engine: engine,
@@ -57,16 +80,219 @@ final class MuffleAudioControllerTests: XCTestCase {
                 .init(isOn: pauseSubject.eraseToAnyPublisher(), turnOff: { pauseSubject.send(false) }),
             ],
             resumeDelay: { delay },
-            notify: { notices.append($0) }
+            notify: { notices.append($0) },
+            willSleep: sleepSubject.eraseToAnyPublisher(),
+            didWake: wakeSubject.eraseToAnyPublisher()
         )
-        return Rig(controller: controller, engine: engine, mute: muteSubject, pause: pauseSubject, notices: { notices })
+        return Rig(
+            controller: controller,
+            engine: engine,
+            mute: muteSubject,
+            pause: pauseSubject,
+            willSleep: sleepSubject,
+            didWake: wakeSubject,
+            notices: { notices }
+        )
     }
 
     func testNothingHappensWhileMuffleIsOff() {
         let r = rig(enabled: false)
         r.controller.startMuffle(sessionID: UUID())
         r.controller.preview()
-        XCTAssertEqual(r.engine.calls, [])
+        r.willSleep.send()
+        r.didWake.send()
+        XCTAssertEqual(r.engine.events, [])
+    }
+
+    func testMuffleOnConnectsAndOffDisconnects() {
+        let r = rig(enabled: false)
+        XCTAssertEqual(r.engine.events, [])
+
+        r.controller.isMuffleEnabled = true
+        XCTAssertEqual(r.engine.events, [.connect(reason: "enabled")])
+        XCTAssertEqual(r.engine.connectionSessions.count, 1)
+
+        r.controller.isMuffleEnabled = false
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "enabled"),
+            .disconnect(afterGlide: true, reason: "disabled"),
+        ])
+    }
+
+    func testLaunchWithMuffleOnConnects() {
+        let r = rig(enabled: true)
+        XCTAssertEqual(r.engine.events, [.connect(reason: "launch")])
+        XCTAssertEqual(r.engine.connectionSessions.count, 1)
+    }
+
+    func testDictationAndTestOnlyMoveMuffledTargetWhileConnected() async throws {
+        let defaults = freshDefaults()
+        MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 100, fadeOutMs: 100).save(to: defaults)
+        let r = rig(defaults: defaults, enabled: true)
+        XCTAssertEqual(r.engine.events, [.connect(reason: "launch")])
+
+        let a = UUID(), b = UUID()
+        r.controller.startMuffle(sessionID: a)
+        r.controller.stopMuffle(sessionID: a)
+        r.controller.startMuffle(sessionID: b)
+        r.controller.stopMuffle(sessionID: b)
+
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"),
+            .setMuffled(true),
+            .setMuffled(false),
+            .setMuffled(true),
+            .setMuffled(false),
+        ])
+
+        r.controller.preview()
+        XCTAssertTrue(r.controller.isPreviewing)
+        try await Task.sleep(nanoseconds: 1_250_000_000)
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"),
+            .setMuffled(true),
+            .setMuffled(false),
+            .setMuffled(true),
+            .setMuffled(false),
+            .setMuffled(true),
+            .setMuffled(false),
+        ])
+        XCTAssertEqual(r.engine.connectionSessions.count, 1, "never reconnected or disconnected while connected")
+    }
+
+    func testDictationWhileDisconnectedTriesToConnectOnce() {
+        let r = rig(enabled: true)
+        let launchSession = r.engine.connectionSessions[0]
+        r.engine.onFailure?(launchSession, .rebuildLimit)
+        XCTAssertEqual(r.notices(), [.rebuildLimit])
+        XCTAssertTrue(r.controller.isMuffleEnabled, "failure leaves Muffle enabled so next use can retry")
+
+        // First dictation after failure tries to connect once, then muffles.
+        let a = UUID()
+        r.controller.startMuffle(sessionID: a)
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"),
+            .connect(reason: "dictation"),
+            .setMuffled(true),
+        ])
+        XCTAssertEqual(r.engine.connectionSessions.count, 2)
+        XCTAssertEqual(r.engine.connectionSessions[1], a)
+
+        // Stopping and starting another dictation reuses the live connection without reconnecting.
+        r.controller.stopMuffle(sessionID: a)
+        let b = UUID()
+        r.controller.startMuffle(sessionID: b)
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"),
+            .connect(reason: "dictation"),
+            .setMuffled(true),
+            .setMuffled(false),
+            .setMuffled(true),
+        ])
+        XCTAssertEqual(r.engine.connectionSessions.count, 2)
+
+        // If a connection fails again, a Test also tries to connect once.
+        r.engine.onFailure?(a, .permission)
+        XCTAssertEqual(r.notices(), [.rebuildLimit, .permission])
+        r.controller.preview()
+        XCTAssertEqual(r.engine.connectionSessions.count, 3)
+        XCTAssertEqual(r.engine.events.suffix(2), [
+            .connect(reason: "test"),
+            .setMuffled(true),
+        ])
+    }
+
+    func testTurningMuffleOffDuringAGlideDisconnectsAfterTheGlide() {
+        let r = rig(enabled: true)
+        r.controller.startMuffle(sessionID: UUID())
+        r.controller.isMuffleEnabled = false
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"),
+            .setMuffled(true),
+            .setMuffled(false),
+            .disconnect(afterGlide: true, reason: "disabled"),
+        ])
+    }
+
+    func testSleepDisconnectsAndWakeReconnects() {
+        let r = rig(enabled: true)
+        XCTAssertEqual(r.engine.events, [.connect(reason: "launch")])
+
+        r.controller.startMuffle(sessionID: UUID())
+        r.willSleep.send()
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"),
+            .setMuffled(true),
+            .disconnect(afterGlide: false, reason: "sleep"),
+        ])
+
+        r.didWake.send()
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"),
+            .setMuffled(true),
+            .disconnect(afterGlide: false, reason: "sleep"),
+            .connect(reason: "wake"),
+        ])
+        XCTAssertEqual(r.engine.connectionSessions.count, 2)
+
+        // Turning Muffle off before sleep means wake must not reconnect.
+        r.controller.isMuffleEnabled = false
+        r.willSleep.send()
+        r.didWake.send()
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"),
+            .setMuffled(true),
+            .disconnect(afterGlide: false, reason: "sleep"),
+            .connect(reason: "wake"),
+            .disconnect(afterGlide: true, reason: "disabled"),
+        ])
+        XCTAssertEqual(r.engine.connectionSessions.count, 2)
+    }
+
+    func testMenuItemAndSettingsToggleShareOneValueAndExclusivity() {
+        let r = rig(enabled: false, mute: true, pause: true)
+        let menuItem = MuffleMenuBarItem(muffle: r.controller)
+        let settingsRows = MuffleAudioSettingsRows(muffle: r.controller)
+
+        XCTAssertFalse(menuItem.isMuffleEnabledBinding.wrappedValue)
+        XCTAssertFalse(settingsRows.isMuffleEnabledBinding.wrappedValue)
+
+        // Turning on via the menu bar item updates Settings, turns Mute and Pause off, and connects.
+        menuItem.isMuffleEnabledBinding.wrappedValue = true
+        XCTAssertTrue(r.controller.isMuffleEnabled)
+        XCTAssertTrue(menuItem.isMuffleEnabledBinding.wrappedValue)
+        XCTAssertTrue(settingsRows.isMuffleEnabledBinding.wrappedValue)
+        XCTAssertFalse(r.mute.value)
+        XCTAssertFalse(r.pause.value)
+        XCTAssertEqual(r.engine.events, [.connect(reason: "enabled")])
+
+        // Turning off via Settings updates the menu bar item and disconnects.
+        settingsRows.isMuffleEnabledBinding.wrappedValue = false
+        XCTAssertFalse(r.controller.isMuffleEnabled)
+        XCTAssertFalse(menuItem.isMuffleEnabledBinding.wrappedValue)
+        XCTAssertFalse(settingsRows.isMuffleEnabledBinding.wrappedValue)
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "enabled"),
+            .disconnect(afterGlide: true, reason: "disabled"),
+        ])
+
+        // Turning on via Settings, then enabling Mute turns both toggles off and disconnects.
+        settingsRows.isMuffleEnabledBinding.wrappedValue = true
+        XCTAssertTrue(menuItem.isMuffleEnabledBinding.wrappedValue)
+        r.mute.send(true)
+        XCTAssertFalse(r.controller.isMuffleEnabled)
+        XCTAssertFalse(menuItem.isMuffleEnabledBinding.wrappedValue)
+        XCTAssertFalse(settingsRows.isMuffleEnabledBinding.wrappedValue)
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "enabled"),
+            .disconnect(afterGlide: true, reason: "disabled"),
+            .connect(reason: "enabled"),
+            .disconnect(afterGlide: true, reason: "disabled"),
+        ])
+
+        // Default initializers both bind to MuffleAudioController.shared.
+        XCTAssertTrue(MuffleMenuBarItem().muffle === MuffleAudioController.shared)
+        XCTAssertTrue(MuffleAudioSettingsRows().muffle === MuffleAudioController.shared)
     }
 
     func testAStopForAnOlderSessionIsIgnored() {
@@ -75,11 +301,16 @@ final class MuffleAudioControllerTests: XCTestCase {
         r.controller.startMuffle(sessionID: a)
         r.controller.startMuffle(sessionID: b)
         r.controller.stopMuffle(sessionID: a)
-        XCTAssertEqual(r.engine.calls, ["engage", "engage"])
+        XCTAssertEqual(r.engine.events, [.connect(reason: "launch"), .setMuffled(true), .setMuffled(true)])
         r.controller.stopMuffle(sessionID: nil)
-        XCTAssertEqual(r.engine.calls, ["engage", "engage"])
+        XCTAssertEqual(r.engine.events, [.connect(reason: "launch"), .setMuffled(true), .setMuffled(true)])
         r.controller.stopMuffle(sessionID: b)
-        XCTAssertEqual(r.engine.calls, ["engage", "engage", "release"])
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"),
+            .setMuffled(true),
+            .setMuffled(true),
+            .setMuffled(false),
+        ])
     }
 
     func testADelayedReleaseNeverEndsTheNextDictation() async throws {
@@ -89,12 +320,17 @@ final class MuffleAudioControllerTests: XCTestCase {
         r.controller.stopMuffle(sessionID: a)
         r.controller.startMuffle(sessionID: b)
         try await Task.sleep(nanoseconds: 150_000_000)
-        XCTAssertEqual(r.engine.calls, ["engage", "engage"])
+        XCTAssertEqual(r.engine.events, [.connect(reason: "launch"), .setMuffled(true), .setMuffled(true)])
 
         r.controller.stopMuffle(sessionID: b)
-        XCTAssertEqual(r.engine.calls, ["engage", "engage"], "waits out the 50 ms resume delay")
+        XCTAssertEqual(r.engine.events, [.connect(reason: "launch"), .setMuffled(true), .setMuffled(true)], "waits out the 50 ms resume delay")
         try await Task.sleep(nanoseconds: 150_000_000)
-        XCTAssertEqual(r.engine.calls, ["engage", "engage", "release"])
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"),
+            .setMuffled(true),
+            .setMuffled(true),
+            .setMuffled(false),
+        ])
     }
 
     func testMuffleMuteAndPauseAreOneOrTheOther() {
@@ -121,52 +357,63 @@ final class MuffleAudioControllerTests: XCTestCase {
         XCTAssertTrue(r.pause.value)
     }
 
-    func testOnePermissionMessagePerSession() {
+    func testOnePermissionMessagePerConnectionSession() {
         let r = rig()
-        let a = UUID(), b = UUID()
-        r.controller.startMuffle(sessionID: a)
-        r.engine.onFailure?(a, .permission)
-        r.engine.onFailure?(a, .permission)
+        let launchSession = r.engine.connectionSessions[0]
+        r.engine.onFailure?(launchSession, .permission)
+        r.engine.onFailure?(launchSession, .permission)
         XCTAssertEqual(r.notices(), [.permission])
-        r.controller.stopMuffle(sessionID: a)
-        XCTAssertEqual(r.engine.calls, ["engage"], "the engine already tore down")
 
-        r.controller.startMuffle(sessionID: b)
-        r.engine.onFailure?(b, .permission)
-        XCTAssertEqual(r.notices(), [.permission, .permission])
-    }
-
-    func testStaleFailureFromEarlierSessionIsIgnored() {
-        let r = rig()
-        let a = UUID(), b = UUID()
+        let a = UUID()
         r.controller.startMuffle(sessionID: a)
-        r.controller.startMuffle(sessionID: b)
         r.engine.onFailure?(a, .permission)
-        XCTAssertEqual(r.notices(), [], "no message shows for B")
-        r.controller.stopMuffle(sessionID: b)
-        XCTAssertEqual(r.engine.calls, ["engage", "engage", "release"], "B's stop still releases the engine")
+        r.engine.onFailure?(a, .permission)
+        XCTAssertEqual(r.notices(), [.permission, .permission])
+
+        let countBeforeStop = r.engine.events.count
+        r.controller.stopMuffle(sessionID: a)
+        XCTAssertEqual(r.engine.events.count, countBeforeStop, "the engine already tore down")
     }
 
-    func testTurningMuffleOffMidDictationGlidesOut() {
-        let r = rig()
-        r.controller.startMuffle(sessionID: UUID())
+    func testStaleFailureFromEarlierConnectionIsIgnored() {
+        let r = rig(enabled: true)
+        let firstConnection = r.engine.connectionSessions[0]
+
+        // Toggle off and back on to establish a newer connection.
         r.controller.isMuffleEnabled = false
-        XCTAssertEqual(r.engine.calls, ["engage", "release"])
+        r.controller.isMuffleEnabled = true
+        XCTAssertEqual(r.engine.connectionSessions.count, 2)
+
+        let b = UUID()
+        r.controller.startMuffle(sessionID: b)
+        r.engine.onFailure?(firstConnection, .permission)
+        XCTAssertEqual(r.notices(), [], "no message shows for the newer connection")
+
+        r.controller.stopMuffle(sessionID: b)
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"),
+            .disconnect(afterGlide: true, reason: "disabled"),
+            .connect(reason: "enabled"),
+            .setMuffled(true),
+            .setMuffled(false),
+        ], "B's stop still unmuffles on the live connection")
     }
 
     func testSliderValuesPersistReachTheEngineAndResetRestoresDefaults() {
         let defaults = freshDefaults()
         let r = rig(defaults: defaults)
+        XCTAssertEqual(r.controller.tuning, MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 150, fadeOutMs: 450))
         XCTAssertEqual(r.controller.tuning, .defaults)
+
         let tuned = MuffleTuning(cutoffHz: 600, dipDB: -15, fadeInMs: 200, fadeOutMs: 800)
         r.controller.tuning = tuned
         r.controller.startMuffle(sessionID: UUID())
-        XCTAssertEqual(r.engine.tunings, [tuned])
+        XCTAssertEqual(r.engine.tunings.last, tuned)
 
         XCTAssertEqual(rig(defaults: defaults).controller.tuning, tuned, "read back from preferences")
 
         r.controller.resetTuning()
-        XCTAssertEqual(r.controller.tuning, MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 320, fadeOutMs: 450))
+        XCTAssertEqual(r.controller.tuning, MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 150, fadeOutMs: 450))
         XCTAssertEqual(rig(defaults: defaults).controller.tuning, .defaults)
     }
 
@@ -176,11 +423,11 @@ final class MuffleAudioControllerTests: XCTestCase {
         let r = rig(defaults: defaults)
         r.controller.preview()
         XCTAssertTrue(r.controller.isPreviewing)
-        XCTAssertEqual(r.engine.calls, ["engage"])
+        XCTAssertEqual(r.engine.events, [.connect(reason: "launch"), .setMuffled(true)])
         try await Task.sleep(nanoseconds: 900_000_000)
-        XCTAssertEqual(r.engine.calls, ["engage"], "still holding at 0.9 s")
+        XCTAssertEqual(r.engine.events, [.connect(reason: "launch"), .setMuffled(true)], "still holding at 0.9 s")
         try await Task.sleep(nanoseconds: 300_000_000)
-        XCTAssertEqual(r.engine.calls, ["engage", "release"], "released after 0.1 s in plus 1 s hold")
+        XCTAssertEqual(r.engine.events, [.connect(reason: "launch"), .setMuffled(true), .setMuffled(false)], "unmuffled after 0.1 s in plus 1 s hold")
         try await Task.sleep(nanoseconds: 200_000_000)
         XCTAssertFalse(r.controller.isPreviewing)
     }
@@ -194,7 +441,7 @@ final class MuffleAudioControllerTests: XCTestCase {
         r.controller.startMuffle(sessionID: UUID())
         XCTAssertFalse(r.controller.isPreviewing)
         try await Task.sleep(nanoseconds: 1_300_000_000)
-        XCTAssertEqual(r.engine.calls, ["engage", "engage"])
+        XCTAssertEqual(r.engine.events, [.connect(reason: "launch"), .setMuffled(true), .setMuffled(true)])
     }
 
     func testPreviewFailureClearsIsPreviewingAndCancelsPreview() async throws {
@@ -203,13 +450,18 @@ final class MuffleAudioControllerTests: XCTestCase {
         let r = rig(defaults: defaults)
         r.controller.preview()
         XCTAssertTrue(r.controller.isPreviewing)
-        r.engine.onFailure?(r.engine.sessions[0], .permission)
+        r.engine.onFailure?(r.engine.connectionSessions[0], .permission)
         XCTAssertFalse(r.controller.isPreviewing)
         XCTAssertEqual(r.notices(), [.permission])
-        // Starting a dictation right after a failed preview must not be disrupted by the cancelled preview task.
+        // Starting a dictation right after a failed preview reconnects once and must not be disrupted by the cancelled preview task.
         r.controller.startMuffle(sessionID: UUID())
         try await Task.sleep(nanoseconds: 1_250_000_000)
-        XCTAssertEqual(r.engine.calls, ["engage", "engage"])
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"),
+            .setMuffled(true),
+            .connect(reason: "dictation"),
+            .setMuffled(true),
+        ])
     }
 
     func testTurningMuffleOffCancelsPreviewAndClearsIsPreviewing() async throws {
@@ -220,25 +472,23 @@ final class MuffleAudioControllerTests: XCTestCase {
         XCTAssertTrue(r.controller.isPreviewing)
         r.controller.isMuffleEnabled = false
         XCTAssertFalse(r.controller.isPreviewing)
-        XCTAssertEqual(r.engine.calls, ["engage", "release"])
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"),
+            .setMuffled(true),
+            .setMuffled(false),
+            .disconnect(afterGlide: true, reason: "disabled"),
+        ])
         // Re-enabling and starting a dictation must not be ended by the cancelled preview task.
         r.controller.isMuffleEnabled = true
         r.controller.startMuffle(sessionID: UUID())
         try await Task.sleep(nanoseconds: 1_250_000_000)
-        XCTAssertEqual(r.engine.calls, ["engage", "release", "engage"])
-    }
-
-    func testProbesDefaultToOffAndReadFromDefaults() {
-        let defaults = freshDefaults()
-        XCTAssertEqual(MuffleProbes(defaults: defaults), .off)
-
-        defaults.set(true, forKey: MuffleProbes.noCrossfadeKey)
-        XCTAssertEqual(MuffleProbes(defaults: defaults), MuffleProbes(noCrossfade: true, overlapHandover: false))
-
-        defaults.set(true, forKey: MuffleProbes.overlapHandoverKey)
-        XCTAssertEqual(MuffleProbes(defaults: defaults), MuffleProbes(noCrossfade: true, overlapHandover: true))
-
-        defaults.set(false, forKey: MuffleProbes.noCrossfadeKey)
-        XCTAssertEqual(MuffleProbes(defaults: defaults), MuffleProbes(noCrossfade: false, overlapHandover: true))
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"),
+            .setMuffled(true),
+            .setMuffled(false),
+            .disconnect(afterGlide: true, reason: "disabled"),
+            .connect(reason: "enabled"),
+            .setMuffled(true),
+        ])
     }
 }
