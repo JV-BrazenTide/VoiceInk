@@ -222,8 +222,8 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
             if live != nil {
                 stopLive(reason: "replace unhealthy connection")
             }
-            // Wake can land while Core Audio is still bringing devices back.
-            start(progress: 0, reason: reason, isRebuild: false, startedNs: muffleNowNs(), retriable: reason == "wake")
+            // Wake, login or a just-plugged device can land while Core Audio is still setting devices up.
+            start(progress: 0, reason: reason, isRebuild: false, startedNs: muffleNowNs())
         }
     }
 
@@ -312,7 +312,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         live.timer?.schedule(deadline: .now() + interval, repeating: interval)
     }
 
-    private func start(progress: Double, reason: String, isRebuild: Bool, startedNs: UInt64, retriable: Bool = false) {
+    private func start(progress: Double, reason: String, isRebuild: Bool, startedNs: UInt64) {
         switch build(progress: progress) {
         case .success(let built):
             let reason = reconnect.attempt > 0 ? "\(reason), retry \(reconnect.attempt)" : reason
@@ -339,7 +339,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
                 )
             }
         case .failure(let failure):
-            switch reconnect.tryFailed(failure, retriable: retriable, at: Self.now()) {
+            switch reconnect.tryFailed(failure, at: Self.now()) {
             case .fail(let failure):
                 fail(failure)
             case .retry(let token, let attempt, let at):
@@ -352,7 +352,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
                 queue.asyncAfter(deadline: .now() + wait) { [weak self] in
                     guard let self, self.reconnect.isCurrent(token), self.stayConnected, self.live == nil else { return }
                     self.start(
-                        progress: progress, reason: reason, isRebuild: isRebuild, startedNs: muffleNowNs(), retriable: true
+                        progress: progress, reason: reason, isRebuild: isRebuild, startedNs: muffleNowNs()
                     )
                 }
             }
@@ -376,7 +376,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
                 }
                 self.start(
                     progress: self.retryProgress, reason: "output changed while retrying", isRebuild: true,
-                    startedNs: muffleNowNs(), retriable: true
+                    startedNs: muffleNowNs()
                 )
             }
         }
@@ -540,7 +540,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
                 : (current.ioStalled ? "IO proc stalled" : (current.secondLogic ? "second Logic Pro" : "output changed"))
             let startedNs = muffleNowNs()
             self.stopLive(reason: nil)
-            self.start(progress: progress, reason: reason, isRebuild: true, startedNs: startedNs, retriable: true)
+            self.start(progress: progress, reason: reason, isRebuild: true, startedNs: startedNs)
         }
     }
 
@@ -567,31 +567,26 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         let stereoPair = Self.preferredStereo(output)
         let streamCount = Self.objects(output, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeOutput).count
         let deviceChannels = Self.bufferChannels(output, scope: kAudioObjectPropertyScopeOutput)
-        guard var layout = MuffleTapLayout.choose(streamCount: streamCount, bufferChannels: deviceChannels, stereoPair: stereoPair)
-        else { return abandon(.setup("no output channels")) }
-        if case .stream = layout {} else {
-            live.tapNote = " (no single output stream to tap: streams \(streamCount), buffers \(deviceChannels), pair \(String(describing: stereoPair)))"
-        }
-
         let processes = Self.processes()
         live.knownProcesses = Set(processes.map(\.object))
         let logic = MuffleLogic.processObjects(processes)
         live.logicObjects = logic.count
-        var description = Self.tapDescription(layout: layout, deviceUID: outputUID, excluding: [ownProcess] + logic)
-        var made = Self.makeTap(description, channels: layout.targets.count)
-        if case .stream = layout, case .failure(let failure) = made,
-            let mixdown = MuffleTapLayout.choose(
-                streamCount: streamCount, bufferChannels: deviceChannels, stereoPair: stereoPair, byStream: false)
-        {
-            live.tapNote = " (the stream tap failed: \(failure))"
-            layout = mixdown
-            description = Self.tapDescription(layout: layout, deviceUID: outputUID, excluding: [ownProcess] + logic)
-            made = Self.makeTap(description, channels: layout.targets.count)
-        }
+        var description: CATapDescription?
+        guard let choice = MuffleTapChoice.make(
+            streamCount: streamCount, bufferChannels: deviceChannels, stereoPair: stereoPair,
+            retryFollows: { reconnect.willRetry($0) },
+            make: { layout in
+                let made = Self.tapDescription(layout: layout, deviceUID: outputUID, excluding: [ownProcess] + logic)
+                description = made
+                return Self.makeTap(made, channels: layout.targets.count)
+            }
+        ), let description else { return abandon(.setup("no output channels")) }
+        let layout = choice.layout
         live.layout = layout
+        live.tapNote = choice.note
         let tap: AudioObjectID
         let tapFormat: AudioStreamBasicDescription
-        switch made {
+        switch choice.tap {
         case .success(let value): (tap, tapFormat) = value
         case .failure(let failure): return abandon(failure)
         }

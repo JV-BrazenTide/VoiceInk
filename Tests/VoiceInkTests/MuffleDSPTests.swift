@@ -728,7 +728,7 @@ final class MuffleDSPTests: XCTestCase {
 
     // MARK: - Reconnect retries
 
-    func testOnlySetupAndUnknownProcessFailuresRetryAndOnlyFromARebuildOrWake() {
+    func testOnlySetupAndUnknownProcessFailuresRetry() {
         XCTAssertTrue(MuffleReconnect.isRetryable(.setup("tap 0")))
         XCTAssertTrue(MuffleReconnect.isRetryable(.ownProcessUnknown))
         XCTAssertFalse(MuffleReconnect.isRetryable(.permission))
@@ -736,13 +736,12 @@ final class MuffleDSPTests: XCTestCase {
         XCTAssertFalse(MuffleReconnect.isRetryable(.rebuildLimit))
 
         var reconnect = MuffleReconnect()
-        XCTAssertEqual(reconnect.tryFailed(.permission, retriable: true, at: 5), .fail(.permission))
-        XCTAssertEqual(reconnect.tryFailed(.multiOutput, retriable: true, at: 5), .fail(.multiOutput))
-        XCTAssertEqual(reconnect.tryFailed(.setup("tap 0"), retriable: false, at: 5), .fail(.setup("tap 0")), "launch or toggle")
+        XCTAssertEqual(reconnect.tryFailed(.permission, at: 5), .fail(.permission))
+        XCTAssertEqual(reconnect.tryFailed(.multiOutput, at: 5), .fail(.multiOutput))
         XCTAssertFalse(reconnect.isRetrying)
 
-        guard case .retry = reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 5) else { return XCTFail() }
-        XCTAssertEqual(reconnect.tryFailed(.permission, retriable: true, at: 5.4), .fail(.permission), "permission mid-retry shows at once")
+        guard case .retry = reconnect.tryFailed(.setup("tap 0"), at: 5) else { return XCTFail() }
+        XCTAssertEqual(reconnect.tryFailed(.permission, at: 5.4), .fail(.permission), "permission mid-retry shows at once")
         XCTAssertFalse(reconnect.isRetrying)
     }
 
@@ -750,11 +749,11 @@ final class MuffleDSPTests: XCTestCase {
         XCTAssertEqual(MuffleReconnect.retryOffsets, [0.3, 0.8, 2.0])
         var reconnect = MuffleReconnect()
         let token = reconnect.token
-        XCTAssertEqual(reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 10), .retry(token: token, attempt: 1, at: 10.3))
-        XCTAssertEqual(reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 10.45), .retry(token: token, attempt: 2, at: 10.8))
-        XCTAssertEqual(reconnect.tryFailed(.ownProcessUnknown, retriable: true, at: 10.95), .retry(token: token, attempt: 3, at: 12.0))
+        XCTAssertEqual(reconnect.tryFailed(.setup("tap 0"), at: 10), .retry(token: token, attempt: 1, at: 10.3))
+        XCTAssertEqual(reconnect.tryFailed(.setup("tap 0"), at: 10.45), .retry(token: token, attempt: 2, at: 10.8))
+        XCTAssertEqual(reconnect.tryFailed(.ownProcessUnknown, at: 10.95), .retry(token: token, attempt: 3, at: 12.0))
         XCTAssertTrue(reconnect.isCurrent(token))
-        XCTAssertEqual(reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 12.15), .fail(.setup("tap 0")))
+        XCTAssertEqual(reconnect.tryFailed(.setup("tap 0"), at: 12.15), .fail(.setup("tap 0")))
         XCTAssertFalse(reconnect.isRetrying)
         XCTAssertFalse(reconnect.isCurrent(token))
         XCTAssertEqual(reconnect.attempt, 0)
@@ -764,7 +763,7 @@ final class MuffleDSPTests: XCTestCase {
         var reconnect = MuffleReconnect()
         XCTAssertTrue(reconnect.rebuildRequested(at: 0))
         for t in [0.2, 0.5, 1.0] {
-            guard case .retry = reconnect.tryFailed(.setup("tap 0"), retriable: true, at: t) else { return XCTFail() }
+            guard case .retry = reconnect.tryFailed(.setup("tap 0"), at: t) else { return XCTFail() }
         }
         XCTAssertEqual(reconnect.window.timestamps, [0], "one device change is one rebuild")
         XCTAssertTrue(reconnect.rebuildRequested(at: 3))
@@ -775,15 +774,15 @@ final class MuffleDSPTests: XCTestCase {
     func testANewDeviceChangeDuringRetriesStartsThemOver() {
         var reconnect = MuffleReconnect()
         XCTAssertTrue(reconnect.rebuildRequested(at: 0))
-        _ = reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 0.1)
-        guard case .retry(let oldToken, 2, _) = reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 0.5) else {
+        _ = reconnect.tryFailed(.setup("tap 0"), at: 0.1)
+        guard case .retry(let oldToken, 2, _) = reconnect.tryFailed(.setup("tap 0"), at: 0.5) else {
             return XCTFail()
         }
 
         XCTAssertTrue(reconnect.rebuildRequested(at: 1.0))
         XCTAssertFalse(reconnect.isCurrent(oldToken), "the old schedule's pending try no longer runs")
         XCTAssertEqual(
-            reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 1.2),
+            reconnect.tryFailed(.setup("tap 0"), at: 1.2),
             .retry(token: reconnect.token, attempt: 1, at: 1.5),
             "the schedule restarts from the newest failure"
         )
@@ -794,7 +793,7 @@ final class MuffleDSPTests: XCTestCase {
         for stopRetries in [{ (r: inout MuffleReconnect) in r.stop() }, { (r: inout MuffleReconnect) in r.reset() }] {
             var reconnect = MuffleReconnect()
             XCTAssertTrue(reconnect.rebuildRequested(at: 0))
-            guard case .retry(let token, _, _) = reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 0.1) else {
+            guard case .retry(let token, _, _) = reconnect.tryFailed(.setup("tap 0"), at: 0.1) else {
                 return XCTFail()
             }
             stopRetries(&reconnect)
@@ -805,6 +804,83 @@ final class MuffleDSPTests: XCTestCase {
         XCTAssertTrue(reconnect.rebuildRequested(at: 0))
         reconnect.reset()
         XCTAssertEqual(reconnect.window.timestamps, [], "a new connect gets a fresh rebuild budget")
+    }
+
+    func testARetryFollowsUntilTheThirdRetryHasFailed() {
+        var reconnect = MuffleReconnect()
+        XCTAssertTrue(reconnect.willRetry(.setup("tap 0"), ), "first try")
+        XCTAssertFalse(reconnect.willRetry(.permission, ))
+        for t in [0.0, 0.3, 0.8] {
+            guard case .retry = reconnect.tryFailed(.setup("tap 0"), at: t) else { return XCTFail() }
+            XCTAssertEqual(reconnect.willRetry(.setup("tap 0"), ), reconnect.attempt < 3, "after retry \(reconnect.attempt)")
+        }
+        XCTAssertEqual(reconnect.tryFailed(.setup("tap 0"), at: 2.0), .fail(.setup("tap 0")))
+
+        for restart in [{ (r: inout MuffleReconnect) in r.stop() }, { (r: inout MuffleReconnect) in _ = r.rebuildRequested(at: 3) }] {
+            var reconnect = MuffleReconnect()
+            for t in [0.0, 0.3, 0.8] { _ = reconnect.tryFailed(.setup("tap 0"), at: t) }
+            XCTAssertFalse(reconnect.willRetry(.setup("tap 0"), ))
+            restart(&reconnect)
+            XCTAssertTrue(reconnect.willRetry(.setup("tap 0"), ))
+        }
+    }
+
+    // MARK: - Stream tap, then mixdown
+
+    private typealias Choice = (layout: MuffleTapLayout, tap: Result<Int, MuffleFailure>, note: String)
+
+    /// SSL 2+: one 4-channel stream, pair 1/2. The fake stream tap fails with `streamFailure`.
+    private func chooseOnSSL(
+        streamFailure: MuffleFailure, mixdownFails: Bool = false, retryFollows: Bool
+    ) -> (Choice?, [MuffleTapLayout]) {
+        var calls: [MuffleTapLayout] = []
+        let choice = MuffleTapChoice.make(
+            streamCount: 1, bufferChannels: [4], stereoPair: (1, 2), retryFollows: { _ in retryFollows }
+        ) { layout -> Result<Int, MuffleFailure> in
+            calls.append(layout)
+            if case .stream = layout { return .failure(streamFailure) }
+            return mixdownFails ? .failure(.setup("tap 0")) : .success(7)
+        }
+        return (choice, calls)
+    }
+
+    func testAStreamTapFailureBeforeTheLastTryRetriesInsteadOfFallingBack() {
+        for failure in [MuffleFailure.setup("tap 0"), .setup("tap has 2 channels, expected 4")] {
+            let (choice, calls) = chooseOnSSL(streamFailure: failure, retryFollows: true)
+            XCTAssertEqual(choice?.layout, .stream(index: 0, firstChannel: 1, channels: 4), "\(failure)")
+            XCTAssertEqual(choice?.tap, .failure(failure))
+            XCTAssertEqual(calls.count, 1, "no mixdown tap is made when a retry follows")
+        }
+    }
+
+    func testTheLastTryStillFallsBackToTheMixdown() {
+        for failure in [MuffleFailure.setup("tap 0"), .setup("tap has 2 channels, expected 4")] {
+            let (choice, calls) = chooseOnSSL(streamFailure: failure, retryFollows: false)
+            XCTAssertEqual(choice?.layout, .stereoMixdown(left: 1, right: 2))
+            XCTAssertEqual(choice?.tap, .success(7))
+            XCTAssertEqual(choice?.note, " (the stream tap failed: \(failure))")
+            XCTAssertEqual(calls.count, 2)
+        }
+        let (bothFail, _) = chooseOnSSL(streamFailure: .setup("tap 0"), mixdownFails: true, retryFollows: false)
+        XCTAssertEqual(bothFail?.layout, .stereoMixdown(left: 1, right: 2))
+        XCTAssertEqual(bothFail?.tap, .failure(.setup("tap 0")), "the mixdown's failure")
+    }
+
+    func testAPairSplitAcrossStreamsGoesStraightToTheMixdown() {
+        var calls: [MuffleTapLayout] = []
+        let choice = MuffleTapChoice.make(
+            streamCount: 2, bufferChannels: [2, 2], stereoPair: (2, 3), retryFollows: { _ in true }
+        ) { layout -> Result<Int, MuffleFailure> in
+            calls.append(layout)
+            return .success(7)
+        }
+        XCTAssertEqual(choice?.layout, .stereoMixdown(left: 2, right: 3))
+        XCTAssertEqual(choice?.tap, .success(7))
+        XCTAssertEqual(calls, [.stereoMixdown(left: 2, right: 3)])
+        XCTAssertTrue(choice?.note.hasPrefix(" (no single output stream to tap:") == true)
+        XCTAssertNil(MuffleTapChoice.make(
+            streamCount: 0, bufferChannels: [], stereoPair: nil, retryFollows: { _ in true }
+        ) { _ -> Result<Int, MuffleFailure> in .success(7) })
     }
 }
 

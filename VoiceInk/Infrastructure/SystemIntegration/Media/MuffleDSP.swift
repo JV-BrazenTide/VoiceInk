@@ -170,6 +170,33 @@ enum MuffleTapLayout: Equatable {
     }
 }
 
+/// Picks an output's tap layout and makes the tap, falling back from a failed stream tap to the mixdown.
+enum MuffleTapChoice {
+    /// `retryFollows`: whether a failure of this try will be retried. `note` is appended to the tap's log line.
+    /// Nil when the output has no channels.
+    static func make<Tap>(
+        streamCount: Int,
+        bufferChannels: [Int],
+        stereoPair: (Int, Int)?,
+        retryFollows: (MuffleFailure) -> Bool,
+        make: (MuffleTapLayout) -> Result<Tap, MuffleFailure>
+    ) -> (layout: MuffleTapLayout, tap: Result<Tap, MuffleFailure>, note: String)? {
+        guard let layout = MuffleTapLayout.choose(streamCount: streamCount, bufferChannels: bufferChannels, stereoPair: stereoPair)
+        else { return nil }
+        guard case .stream = layout else {
+            let note = " (no single output stream to tap: streams \(streamCount), buffers \(bufferChannels), pair \(String(describing: stereoPair)))"
+            return (layout, make(layout), note)
+        }
+        let made = make(layout)
+        // A doomed mixdown would cost another 1 s Core Audio wait, and a mixdown that works is 6 dB quieter on > 2 channels.
+        guard case .failure(let failure) = made, !retryFollows(failure),
+            let mixdown = MuffleTapLayout.choose(
+                streamCount: streamCount, bufferChannels: bufferChannels, stereoPair: stereoPair, byStream: false)
+        else { return (layout, made, "") }
+        return (mixdown, make(mixdown), " (the stream tap failed: \(failure))")
+    }
+}
+
 /// Where each tap channel is read and which output channel it is written to, one filter per route.
 struct MufflePlan: Equatable, CustomStringConvertible {
     struct Route: Equatable {
@@ -434,8 +461,8 @@ struct MuffleRebuildWindow: Equatable {
     }
 }
 
-/// Rebuild cap plus retries of a reconnect that fails while Core Audio is still setting up a device. Only a rebuild
-/// (device change, abnormal IO stop, stalled IO proc) or a wake reconnect retries; retries don't count toward the cap.
+/// Rebuild cap plus retries of a connect or rebuild that fails while Core Audio is still setting up a device.
+/// Retries don't count toward the cap.
 struct MuffleReconnect {
     /// Seconds from the first failed try to each retry.
     static let retryOffsets: [TimeInterval] = [0.3, 0.8, 2.0]
@@ -468,9 +495,14 @@ struct MuffleReconnect {
         return window.recordRebuild(at: now)
     }
 
-    /// A try failed. `retriable`: it was a rebuild, a wake reconnect, or a retry of one.
-    mutating func tryFailed(_ failure: MuffleFailure, retriable: Bool, at now: TimeInterval) -> Decision {
-        guard retriable, Self.isRetryable(failure), attempt < Self.retryOffsets.count else {
+    /// Whether `tryFailed` would retry this failure now: before the third retry has failed.
+    func willRetry(_ failure: MuffleFailure) -> Bool {
+        Self.isRetryable(failure) && attempt < Self.retryOffsets.count
+    }
+
+    /// A try failed: any connect, rebuild or retry.
+    mutating func tryFailed(_ failure: MuffleFailure, at now: TimeInterval) -> Decision {
+        guard willRetry(failure) else {
             stop()
             return .fail(failure)
         }
