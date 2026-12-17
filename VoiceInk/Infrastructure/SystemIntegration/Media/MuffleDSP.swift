@@ -126,48 +126,78 @@ struct MuffleSlot: Equatable {
     var stride: Int
 }
 
-/// Where the tap's left and right are read and where the device's stereo pair (or single channel) is written.
-struct MufflePlan: Equatable {
-    var inputLeft: MuffleSlot
-    var inputRight: MuffleSlot
-    var outputLeft: MuffleSlot
-    /// nil: a mono output, written the average of left and right.
-    var outputRight: MuffleSlot?
+/// Which tap Muffle makes on the default output.
+enum MuffleTapLayout: Equatable {
+    /// The output's own stream `index`, its channels written back to device channels `firstChannel...` (1-based), at unity.
+    case stream(index: Int, firstChannel: Int, channels: Int)
+    /// Fallback: a stereo mixdown written to the device's stereo pair. Core Audio scales it by 2 ÷ device channels.
+    case stereoMixdown(left: Int, right: Int)
+    /// Fallback for a mono output.
+    case monoMixdown
 
-    /// `tapBuffers`: the input buffers that belong to the tap, by index, with their channel counts.
-    /// `outputChannels`: every output buffer's channel count. `stereoPair`: the device's 1-based preferred channels.
-    static func make(tapBuffers: [(index: Int, channels: Int)], outputChannels: [Int], stereoPair: (Int, Int)?) -> MufflePlan? {
-        var tapSlots: [MuffleSlot] = []
-        for buffer in tapBuffers where buffer.channels > 0 {
-            for channel in 0..<buffer.channels {
-                tapSlots.append(MuffleSlot(buffer: buffer.index, channel: channel, stride: buffer.channels))
-            }
-        }
-        guard let inputLeft = tapSlots.first else { return nil }
-        let inputRight = tapSlots.count > 1 ? tapSlots[1] : inputLeft
-
-        var outputSlots: [MuffleSlot] = []
-        for (index, channels) in outputChannels.enumerated() where channels > 0 {
-            for channel in 0..<channels {
-                outputSlots.append(MuffleSlot(buffer: index, channel: channel, stride: channels))
-            }
-        }
-        guard !outputSlots.isEmpty else { return nil }
-        guard outputSlots.count > 1 else {
-            return MufflePlan(inputLeft: inputLeft, inputRight: inputRight, outputLeft: outputSlots[0], outputRight: nil)
-        }
+    /// `streamCount`: the device's output streams. `bufferChannels`: its IO buffers' channel counts.
+    /// `stereoPair`: its 1-based preferred channels. `byStream` false: the stream tap failed, so pick the mixdown.
+    static func choose(
+        streamCount: Int, bufferChannels: [Int], stereoPair: (Int, Int)?, byStream: Bool = true
+    ) -> MuffleTapLayout? {
+        let total = bufferChannels.reduce(0, +)
+        guard total > 0 else { return nil }
         var pair = (1, 2)
-        if let stereoPair, stereoPair.0 != stereoPair.1,
-            (1...outputSlots.count).contains(stereoPair.0), (1...outputSlots.count).contains(stereoPair.1)
-        {
+        if let stereoPair, stereoPair.0 != stereoPair.1, (1...total).contains(stereoPair.0), (1...total).contains(stereoPair.1) {
             pair = stereoPair
         }
-        return MufflePlan(
-            inputLeft: inputLeft,
-            inputRight: inputRight,
-            outputLeft: outputSlots[pair.0 - 1],
-            outputRight: outputSlots[pair.1 - 1]
-        )
+        // A non-interleaved stream has one buffer per channel, so buffers no longer name streams.
+        if byStream, streamCount == bufferChannels.count {
+            var first = 1
+            for (index, channels) in bufferChannels.enumerated() {
+                let range = first..<(first + channels)
+                if total == 1 || (range.contains(pair.0) && range.contains(pair.1)) {
+                    return .stream(index: index, firstChannel: first, channels: channels)
+                }
+                first += channels
+            }
+        }
+        return total == 1 ? .monoMixdown : .stereoMixdown(left: pair.0, right: pair.1)
+    }
+
+    /// The 1-based device channel each tap channel is written to, in tap order.
+    var targets: [Int] {
+        switch self {
+        case .stream(_, let first, let channels): Array(first..<(first + channels))
+        case .stereoMixdown(let left, let right): [left, right]
+        case .monoMixdown: [1]
+        }
+    }
+}
+
+/// Where each tap channel is read and which output channel it is written to, one filter per route.
+struct MufflePlan: Equatable, CustomStringConvertible {
+    struct Route: Equatable {
+        var input: MuffleSlot
+        var output: MuffleSlot
+    }
+
+    var routes: [Route]
+
+    /// `tapBuffers`: the input buffers that belong to the tap, by index, with their channel counts.
+    /// `outputChannels`: every output buffer's channel count. `targets`: `MuffleTapLayout.targets`.
+    static func make(tapBuffers: [(index: Int, channels: Int)], outputChannels: [Int], targets: [Int]) -> MufflePlan? {
+        func slots(_ buffers: [(index: Int, channels: Int)]) -> [MuffleSlot] {
+            buffers.flatMap { buffer in
+                (0..<max(buffer.channels, 0)).map { MuffleSlot(buffer: buffer.index, channel: $0, stride: buffer.channels) }
+            }
+        }
+        let inputs = slots(tapBuffers)
+        let outputs = slots(outputChannels.enumerated().map { (index: $0.offset, channels: $0.element) })
+        guard !inputs.isEmpty, inputs.count == targets.count, targets.allSatisfy({ (1...max(outputs.count, 1)).contains($0) }),
+            !outputs.isEmpty, Set(targets).count == targets.count
+        else { return nil }
+        return MufflePlan(routes: zip(inputs, targets).map { Route(input: $0, output: outputs[$1 - 1]) })
+    }
+
+    var description: String {
+        routes.map { "\($0.input.buffer).\($0.input.channel)/\($0.input.stride)>\($0.output.buffer).\($0.output.channel)/\($0.output.stride)" }
+            .joined(separator: " ")
     }
 }
 
@@ -192,20 +222,23 @@ struct MuffleProcessor {
     private var closedStepRatio = 1.0
     private var dipDBStep = 0.0
     private var tuningRampRemaining = 0
-    private var left = MuffleLowPass()
-    private var right = MuffleLowPass()
+    /// One per tap channel, allocated here so the IO proc never allocates.
+    private var filters: [MuffleLowPass]
     private var cachedProgress = -1.0
     private var coefficients: MuffleSVFCoefficients
     private var gain = 1.0
     private var wet = 0.0
+    private var bypass = true
 
     init(
         tuning: MuffleTuning,
         sampleRate: Double,
         progress: Double = 0,
-        muffled: Bool = false
+        muffled: Bool = false,
+        channels: Int = 2
     ) {
         let tuning = tuning.clamped
+        filters = Array(repeating: MuffleLowPass(), count: max(channels, 2))
         envelope = MuffleEnvelope(tuning: tuning, sampleRate: sampleRate, progress: progress, muffled: muffled)
         self.sampleRate = sampleRate
         open = MuffleCurve.openCutoff(sampleRate: sampleRate)
@@ -251,7 +284,8 @@ struct MuffleProcessor {
         return (MuffleCurve.cutoff(eased: u, open: open, closed: closed), MuffleCurve.gain(eased: u, dipDB: dipDB))
     }
 
-    mutating func next(_ l: Float, _ r: Float) -> (Float, Float) {
+    /// Steps the shared glide one sample; then `process` each channel of that frame.
+    mutating func advance() {
         let p = envelope.step()
         var tuningStepped = false
         if tuningRampRemaining > 0 {
@@ -279,20 +313,22 @@ struct MuffleProcessor {
             gain = MuffleCurve.gain(eased: u, dipDB: dipDB)
             wet = MuffleCurve.wet(eased: u)
         }
-        // The filters run even when bypassed, so their state is warm when the fade starts.
-        let fl = left.process(Double(l), coefficients)
-        let fr = right.process(Double(r), coefficients)
-        if p == 0 {
-            return (l, r)
-        }
-        let dry = 1 - wet
-        return (
-            Float(gain * (Double(l) * dry + fl * wet)),
-            Float(gain * (Double(r) * dry + fr * wet))
-        )
+        bypass = p == 0
     }
 
-    /// Zeroes every output buffer, then writes the processed tap into the plan's slots.
+    mutating func process(_ x: Float, channel: Int) -> Float {
+        // The filters run even when bypassed, so their state is warm when the fade starts.
+        let filtered = filters[channel].process(Double(x), coefficients)
+        if bypass { return x }
+        return Float(gain * (Double(x) * (1 - wet) + filtered * wet))
+    }
+
+    mutating func next(_ l: Float, _ r: Float) -> (Float, Float) {
+        advance()
+        return (process(l, channel: 0), process(r, channel: 1))
+    }
+
+    /// Zeroes every output buffer, then writes each processed tap channel into its route's output slot.
     /// Returns the frames written and whether every input sample was zero. Allocates nothing.
     mutating func render<I: MuffleBufferList, O: MuffleBufferList>(
         input: I, output: O, plan: MufflePlan
@@ -300,41 +336,27 @@ struct MuffleProcessor {
         for index in 0..<output.count {
             output.data(index)?.update(repeating: 0, count: output.sampleCount(index))
         }
-        guard plan.outputLeft.buffer < output.count, let outLeft = output.data(plan.outputLeft.buffer) else {
-            return (0, true)
+        let routes = min(plan.routes.count, filters.count)
+        guard routes > 0 else { return (0, true) }
+        var frames = Int.max
+        for route in plan.routes.prefix(routes) {
+            guard route.output.buffer < output.count, output.data(route.output.buffer) != nil else { return (0, true) }
+            frames = min(frames, output.sampleCount(route.output.buffer) / route.output.stride)
         }
-        var frames = output.sampleCount(plan.outputLeft.buffer) / plan.outputLeft.stride
-        var outRight: UnsafeMutablePointer<Float>?
-        if let slot = plan.outputRight {
-            guard slot.buffer < output.count, let pointer = output.data(slot.buffer) else { return (0, true) }
-            outRight = pointer
-            frames = min(frames, output.sampleCount(slot.buffer) / slot.stride)
-        }
-
-        func source(_ slot: MuffleSlot) -> (UnsafeMutablePointer<Float>, Int)? {
-            guard slot.buffer < input.count, let pointer = input.data(slot.buffer) else { return nil }
-            return (pointer, input.sampleCount(slot.buffer) / slot.stride)
-        }
-        let inLeft = source(plan.inputLeft)
-        let inRight = source(plan.inputRight)
 
         var silent = true
         for frame in 0..<frames {
-            var l: Float = 0
-            var r: Float = 0
-            if let inLeft, frame < inLeft.1 {
-                l = inLeft.0[frame * plan.inputLeft.stride + plan.inputLeft.channel]
-            }
-            if let inRight, frame < inRight.1 {
-                r = inRight.0[frame * plan.inputRight.stride + plan.inputRight.channel]
-            }
-            if l != 0 || r != 0 { silent = false }
-            let (yl, yr) = next(l, r)
-            if let outRight, let slot = plan.outputRight {
-                outLeft[frame * plan.outputLeft.stride + plan.outputLeft.channel] = yl
-                outRight[frame * slot.stride + slot.channel] = yr
-            } else {
-                outLeft[frame * plan.outputLeft.stride + plan.outputLeft.channel] = 0.5 * (yl + yr)
+            advance()
+            for channel in 0..<routes {
+                let route = plan.routes[channel]
+                var x: Float = 0
+                if route.input.buffer < input.count, let source = input.data(route.input.buffer),
+                    frame < input.sampleCount(route.input.buffer) / route.input.stride
+                {
+                    x = source[frame * route.input.stride + route.input.channel]
+                }
+                if x != 0 { silent = false }
+                output.data(route.output.buffer)![frame * route.output.stride + route.output.channel] = process(x, channel: channel)
             }
         }
         return (frames, silent)
@@ -489,5 +511,42 @@ struct MuffleOutputSignature: Equatable {
     ) -> Bool {
         guard outputAlive, aggregateAlive, let current else { return true }
         return running != current
+    }
+}
+
+/// One Core Audio process object, as far as Muffle's exclusion and watchdog rules need it.
+struct MuffleProcess: Equatable {
+    var object: UInt32
+    var bundleID: String?
+    /// Its PID is a running Logic app, not Apple's plug-in host that shares Logic's bundle ID.
+    var isLogicApp = false
+    var isRunningOutput = false
+    var outputDevices: [UInt32] = []
+
+    var isLogic: Bool { bundleID == MuffleLogic.bundleID }
+}
+
+/// Logic Pro plays straight to its output, never through Muffle.
+enum MuffleLogic {
+    static let bundleID = "com.apple.logic10"
+
+    /// Every process object carrying Logic's bundle ID: Logic itself and its plug-in host.
+    static func processObjects(_ processes: [MuffleProcess]) -> [UInt32] {
+        processes.filter(\.isLogic).map(\.object)
+    }
+
+    /// Core Audio's restore list holds a bundle ID once, so a Logic app that starts while another runs isn't left out.
+    static func needsRebuild(known: Set<UInt32>, current: [MuffleProcess]) -> Bool {
+        let apps = current.filter { $0.isLogic && $0.isLogicApp }
+        return apps.count >= 2 && apps.contains { !known.contains($0.object) }
+    }
+}
+
+enum MuffleWatchdog {
+    /// Only another app playing into the tapped device proves the tap should hear sound; Logic is never tapped.
+    static func anotherProcessIsPlaying(_ processes: [MuffleProcess], own: UInt32, tappedDevice: UInt32) -> Bool {
+        processes.contains {
+            $0.object != own && !$0.isLogic && $0.isRunningOutput && $0.outputDevices.contains(tappedDevice)
+        }
     }
 }

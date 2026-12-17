@@ -1,3 +1,4 @@
+import CoreAudio
 import XCTest
 @testable import VoiceInk
 
@@ -168,7 +169,7 @@ final class MuffleDSPTests: XCTestCase {
     // MARK: - Buffer layouts
 
     func testInterleavedStereoInAndOut() {
-        let plan = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [2], stereoPair: (1, 2))!
+        let plan = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [2], targets: [1, 2])!
         let input = TestBuffers([[0.1, 0.2, 0.3, 0.4]])
         let output = TestBuffers([[9, 9, 9, 9]])
         var processor = MuffleProcessor(tuning: .defaults, sampleRate: 48_000)
@@ -178,7 +179,7 @@ final class MuffleDSPTests: XCTestCase {
     }
 
     func testNonInterleavedStereoInAndOut() {
-        let plan = MufflePlan.make(tapBuffers: [(0, 1), (1, 1)], outputChannels: [1, 1], stereoPair: (1, 2))!
+        let plan = MufflePlan.make(tapBuffers: [(0, 1), (1, 1)], outputChannels: [1, 1], targets: [1, 2])!
         let input = TestBuffers([[0.1, 0.3], [0.2, 0.4]])
         let output = TestBuffers([[9, 9], [9, 9]])
         var processor = MuffleProcessor(tuning: .defaults, sampleRate: 48_000)
@@ -187,33 +188,84 @@ final class MuffleDSPTests: XCTestCase {
         XCTAssertEqual(output.values(1), [0.2, 0.4])
     }
 
-    func testMonoOutputGetsTheAverage() {
-        let plan = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [1], stereoPair: nil)!
-        XCTAssertNil(plan.outputRight)
-        let input = TestBuffers([[0.2, 0.4, -0.5, 0.5]])
-        let output = TestBuffers([[9, 9]])
-        var processor = MuffleProcessor(tuning: .defaults, sampleRate: 48_000)
-        _ = processor.render(input: input, output: output, plan: plan)
-        XCTAssertEqual(output.values(0)[0], 0.3, accuracy: 1e-7)
-        XCTAssertEqual(output.values(0)[1], 0, accuracy: 1e-7)
+    func testMonoOutputGetsAOneChannelTapCopiedStraight() {
+        let layout = MuffleTapLayout.choose(streamCount: 1, bufferChannels: [1], stereoPair: (1, 1))
+        XCTAssertEqual(layout, .stream(index: 0, firstChannel: 1, channels: 1))
+        XCTAssertEqual(MuffleTapLayout.choose(streamCount: 1, bufferChannels: [1], stereoPair: nil, byStream: false), .monoMixdown)
+        XCTAssertEqual(MuffleTapLayout.monoMixdown.targets, [1])
+
+        let plan = MufflePlan.make(tapBuffers: [(0, 1)], outputChannels: [1], targets: layout!.targets)!
+        XCTAssertEqual(plan.routes, [.init(input: MuffleSlot(buffer: 0, channel: 0, stride: 1), output: MuffleSlot(buffer: 0, channel: 0, stride: 1))])
+        let output = TestBuffers([[9, 9, 9]])
+        var processor = MuffleProcessor(tuning: .defaults, sampleRate: 48_000, channels: 1)
+        _ = processor.render(input: TestBuffers([[0.2, -0.5, 0.7]]), output: output, plan: plan)
+        XCTAssertEqual(output.values(0).map(\.bitPattern), [Float(0.2), -0.5, 0.7].map(\.bitPattern))
     }
 
-    func testFourChannelOutputUsesThePreferredPairAndZeroesTheRest() {
-        let plan = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [4], stereoPair: (3, 4))!
-        let input = TestBuffers([[0.1, 0.2, 0.3, 0.4]])
-        let output = TestBuffers([[9, 9, 9, 9, 9, 9, 9, 9]])
-        var processor = MuffleProcessor(tuning: .defaults, sampleRate: 48_000)
-        _ = processor.render(input: input, output: output, plan: plan)
-        XCTAssertEqual(output.values(0), [0, 0, 0.1, 0.2, 0, 0, 0.3, 0.4])
+    func testFourChannelOutputTapsItsOwnStreamAndMixdownFallbackUsesThePreferredPair() {
+        // The SSL 2+: one 4-channel stream holding the pair; the whole stream is tapped and written back 1:1.
+        let ssl = MuffleTapLayout.choose(streamCount: 1, bufferChannels: [4], stereoPair: (1, 2))
+        XCTAssertEqual(ssl, .stream(index: 0, firstChannel: 1, channels: 4))
+        XCTAssertEqual(ssl?.targets, [1, 2, 3, 4])
+        XCTAssertEqual(MuffleTapLayout.choose(streamCount: 1, bufferChannels: [4], stereoPair: (3, 4)), ssl)
+        XCTAssertEqual(
+            MuffleTapLayout.choose(streamCount: 2, bufferChannels: [2, 2], stereoPair: (3, 4)),
+            .stream(index: 1, firstChannel: 3, channels: 2)
+        )
+        let second = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [2, 2], targets: [3, 4])!
+        XCTAssertEqual(second.routes.map(\.output), [MuffleSlot(buffer: 1, channel: 0, stride: 2), MuffleSlot(buffer: 1, channel: 1, stride: 2)])
 
-        let split = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [2, 2], stereoPair: (3, 4))!
-        XCTAssertEqual(split.outputLeft, MuffleSlot(buffer: 1, channel: 0, stride: 2))
-        XCTAssertEqual(split.outputRight, MuffleSlot(buffer: 1, channel: 1, stride: 2))
+        // A pair split over two streams falls back to the stereo mixdown, written to the pair; the rest is zeroed.
+        let split = MuffleTapLayout.choose(streamCount: 2, bufferChannels: [2, 2], stereoPair: (2, 3))
+        XCTAssertEqual(split, .stereoMixdown(left: 2, right: 3))
+        let plan = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [2, 2], targets: split!.targets)!
+        let output = TestBuffers([[9, 9, 9, 9], [9, 9, 9, 9]])
+        var processor = MuffleProcessor(tuning: .defaults, sampleRate: 48_000)
+        _ = processor.render(input: TestBuffers([[0.1, 0.2, 0.3, 0.4]]), output: output, plan: plan)
+        XCTAssertEqual(output.values(0), [0, 0.1, 0, 0.3])
+        XCTAssertEqual(output.values(1), [0.2, 0, 0.4, 0])
+    }
+
+    func testFourChannelTapIntoFourChannelOutputIsBitExactAtProgressZero() {
+        let layout = MuffleTapLayout.stream(index: 0, firstChannel: 1, channels: 4)
+        let plan = MufflePlan.make(tapBuffers: [(0, 4)], outputChannels: [4], targets: layout.targets)!
+        var random = SeededRandom(seed: 3)
+        let input = (0..<4_096).map { _ in random.nextSample() }
+        let output = TestBuffers([[Float](repeating: 9, count: input.count)])
+        var processor = MuffleProcessor(tuning: .defaults, sampleRate: 44_100, channels: plan.routes.count)
+        _ = processor.render(input: TestBuffers([input]), output: output, plan: plan)
+        XCTAssertEqual(output.values(0).map(\.bitPattern), input.map(\.bitPattern))
+    }
+
+    func testFourChannelsAreFilteredIndependentlyAtFullMuffle() {
+        let rate = 44_100.0
+        let frames = 8_192
+        let plan = MufflePlan.make(tapBuffers: [(0, 4)], outputChannels: [4], targets: [1, 2, 3, 4])!
+        let tones: [Double?] = [100, 4_000, nil, 250]
+        var input = [Float](repeating: 0, count: frames * 4)
+        for n in 0..<frames {
+            for (c, hz) in tones.enumerated() {
+                if let hz { input[n * 4 + c] = Float(0.5 * sin(2 * .pi * hz * Double(n) / rate)) }
+            }
+        }
+        var processor = MuffleProcessor(tuning: .defaults, sampleRate: rate, progress: 1, muffled: true, channels: 4)
+        let output = TestBuffers([[Float](repeating: 9, count: input.count)])
+        _ = processor.render(input: TestBuffers([input]), output: output, plan: plan)
+        let rendered = output.values(0)
+        for c in 0..<4 {
+            var reference = MuffleProcessor(tuning: .defaults, sampleRate: rate, progress: 1, muffled: true)
+            for n in 0..<frames {
+                let (expected, _) = reference.next(input[n * 4 + c], 0)
+                XCTAssertEqual(rendered[n * 4 + c].bitPattern, expected.bitPattern, "channel \(c + 1), frame \(n)")
+                if rendered[n * 4 + c].bitPattern != expected.bitPattern { return }
+            }
+        }
+        XCTAssertTrue((0..<frames).allSatisfy { rendered[$0 * 4 + 2] == 0 }, "a silent channel stays silent")
     }
 
     func testOnlyTheTapsInputBuffersAreRead() {
         // Buffer 0 is the output device's own microphone; it must never reach the speakers.
-        let plan = MufflePlan.make(tapBuffers: [(1, 2)], outputChannels: [2], stereoPair: (1, 2))!
+        let plan = MufflePlan.make(tapBuffers: [(1, 2)], outputChannels: [2], targets: [1, 2])!
         let input = TestBuffers([[0.9, 0.9], [0.1, 0.2, 0.3, 0.4]])
         let output = TestBuffers([[9, 9, 9, 9]])
         var processor = MuffleProcessor(tuning: .defaults, sampleRate: 48_000)
@@ -222,20 +274,103 @@ final class MuffleDSPTests: XCTestCase {
     }
 
     func testPlanFallbacks() {
-        let badPair = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [4], stereoPair: (5, 6))!
-        XCTAssertEqual(badPair.outputLeft.channel, 0)
-        XCTAssertEqual(badPair.outputRight?.channel, 1)
-        let samePair = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [4], stereoPair: (2, 2))!
-        XCTAssertEqual(samePair.outputRight?.channel, 1)
-        let monoTap = MufflePlan.make(tapBuffers: [(0, 1)], outputChannels: [2], stereoPair: nil)!
-        XCTAssertEqual(monoTap.inputLeft, monoTap.inputRight)
-        XCTAssertNil(MufflePlan.make(tapBuffers: [], outputChannels: [2], stereoPair: nil))
-        XCTAssertNil(MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [], stereoPair: nil))
-        XCTAssertNil(MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [0], stereoPair: nil))
+        // A missing, repeated or out-of-range pair means channels 1 and 2.
+        for pair in [nil, (5, 6), (2, 2)] as [(Int, Int)?] {
+            XCTAssertEqual(
+                MuffleTapLayout.choose(streamCount: 2, bufferChannels: [2, 2], stereoPair: pair),
+                .stream(index: 0, firstChannel: 1, channels: 2)
+            )
+        }
+        XCTAssertEqual(MuffleTapLayout.choose(streamCount: 1, bufferChannels: [4], stereoPair: (5, 6), byStream: false), .stereoMixdown(left: 1, right: 2))
+        // A non-interleaved stream (one buffer per channel) can't be named by buffer, so it keeps the mixdown.
+        XCTAssertEqual(MuffleTapLayout.choose(streamCount: 1, bufferChannels: [1, 1], stereoPair: (1, 2)), .stereoMixdown(left: 1, right: 2))
+        XCTAssertEqual(MuffleTapLayout.choose(streamCount: 1, bufferChannels: [4], stereoPair: (1, 2), byStream: false), .stereoMixdown(left: 1, right: 2))
+        XCTAssertNil(MuffleTapLayout.choose(streamCount: 0, bufferChannels: [], stereoPair: nil))
+        XCTAssertNil(MuffleTapLayout.choose(streamCount: 1, bufferChannels: [0], stereoPair: nil))
+
+        XCTAssertNil(MufflePlan.make(tapBuffers: [], outputChannels: [2], targets: []))
+        XCTAssertNil(MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [], targets: [1, 2]))
+        XCTAssertNil(MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [0], targets: [1, 2]))
+        XCTAssertNil(MufflePlan.make(tapBuffers: [(0, 4)], outputChannels: [4], targets: [1, 2]), "tap and targets disagree")
+        XCTAssertNil(MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [2], targets: [2, 3]), "target past the output")
+        XCTAssertNil(MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [2], targets: [1, 1]), "two channels into one")
+    }
+
+    // MARK: - Tap description, Logic Pro, watchdog
+
+    func testTapDescriptionTapsTheOutputStreamAndLeavesLogicOut() {
+        let stream = MuffleTapEngine.tapDescription(
+            layout: .stream(index: 0, firstChannel: 1, channels: 4), deviceUID: "SSL2+UID", excluding: [7, 41, 42])
+        XCTAssertFalse(stream.isMixdown)
+        XCTAssertFalse(stream.isMono)
+        XCTAssertEqual(stream.deviceUID, "SSL2+UID")
+        XCTAssertEqual(stream.stream, 0)
+        XCTAssertTrue(stream.isExclusive)
+        XCTAssertTrue(stream.isPrivate)
+        XCTAssertEqual(stream.muteBehavior, .mutedWhenTapped)
+        XCTAssertEqual(stream.processes, [7, 41, 42])
+        XCTAssertEqual(
+            MuffleTapEngine.tapDescription(layout: .stream(index: 1, firstChannel: 3, channels: 2), deviceUID: "x", excluding: [7]).stream,
+            1
+        )
+
+        let stereo = MuffleTapEngine.tapDescription(layout: .stereoMixdown(left: 1, right: 2), deviceUID: "x", excluding: [7])
+        XCTAssertTrue(stereo.isMixdown)
+        XCTAssertFalse(stereo.isMono)
+        XCTAssertNil(stereo.deviceUID)
+        XCTAssertTrue(stereo.isExclusive)
+        XCTAssertEqual(stereo.muteBehavior, .mutedWhenTapped)
+        let mono = MuffleTapEngine.tapDescription(layout: .monoMixdown, deviceUID: "x", excluding: [7])
+        XCTAssertTrue(mono.isMixdown)
+        XCTAssertTrue(mono.isMono)
+
+        if #available(macOS 26, *) {
+            for description in [stream, stereo, mono] {
+                XCTAssertEqual(description.bundleIDs, ["com.apple.logic10"])
+                XCTAssertTrue(description.isProcessRestoreEnabled)
+            }
+        }
+    }
+
+    func testLogicProcessObjectsArePickedByBundleID() {
+        let logic = MuffleProcess(object: 41, bundleID: "com.apple.logic10", isLogicApp: true)
+        let host = MuffleProcess(object: 42, bundleID: "com.apple.logic10")
+        let spotify = MuffleProcess(object: 50, bundleID: "com.spotify.client")
+        let unnamed = MuffleProcess(object: 51, bundleID: nil)
+        XCTAssertEqual(MuffleLogic.processObjects([spotify, logic, unnamed, host]), [41, 42])
+        XCTAssertEqual(MuffleLogic.processObjects([]), [])
+        XCTAssertEqual(MuffleLogic.processObjects([spotify, unnamed]), [])
+    }
+
+    func testOnlyASecondLogicAppStartingWhileAnotherRunsForcesARebuild() {
+        let first = MuffleProcess(object: 41, bundleID: "com.apple.logic10", isLogicApp: true)
+        let host = MuffleProcess(object: 42, bundleID: "com.apple.logic10")
+        let second = MuffleProcess(object: 43, bundleID: "com.apple.logic10", isLogicApp: true)
+        let spotify = MuffleProcess(object: 50, bundleID: "com.spotify.client")
+        XCTAssertFalse(MuffleLogic.needsRebuild(known: [50], current: [spotify, first]), "a first Logic")
+        XCTAssertFalse(MuffleLogic.needsRebuild(known: [41, 50], current: [first, spotify, host]), "the plug-in host")
+        XCTAssertFalse(MuffleLogic.needsRebuild(known: [41, 42], current: [first, host, spotify]), "another app")
+        XCTAssertFalse(MuffleLogic.needsRebuild(known: [41, 43], current: [first, second]), "nothing new")
+        XCTAssertTrue(MuffleLogic.needsRebuild(known: [41, 42, 50], current: [first, host, spotify, second]), "a second Logic")
+        XCTAssertTrue(MuffleLogic.needsRebuild(known: [50], current: [spotify, first, second]), "two Logics at once")
+    }
+
+    func testWatchdogCountsOnlyOtherAppsPlayingIntoTheTappedDevice() {
+        let ssl: UInt32 = 90
+        let speakers: UInt32 = 91
+        let own = MuffleProcess(object: 7, bundleID: "com.jvbrazentide.VoiceInkLocal", isRunningOutput: true, outputDevices: [ssl])
+        let logic = MuffleProcess(object: 41, bundleID: "com.apple.logic10", isLogicApp: true, isRunningOutput: true, outputDevices: [ssl])
+        let elsewhere = MuffleProcess(object: 50, bundleID: "com.spotify.client", isRunningOutput: true, outputDevices: [speakers])
+        let idle = MuffleProcess(object: 51, bundleID: "com.apple.Safari", isRunningOutput: false, outputDevices: [ssl])
+        let quiet = [own, logic, elsewhere, idle]
+        XCTAssertFalse(MuffleWatchdog.anotherProcessIsPlaying(quiet, own: 7, tappedDevice: ssl))
+        let music = MuffleProcess(object: 52, bundleID: "com.apple.Music", isRunningOutput: true, outputDevices: [speakers, ssl])
+        XCTAssertTrue(MuffleWatchdog.anotherProcessIsPlaying(quiet + [music], own: 7, tappedDevice: ssl))
+        XCTAssertTrue(MuffleWatchdog.anotherProcessIsPlaying(quiet, own: 7, tappedDevice: speakers), "Spotify plays into the speakers")
     }
 
     func testShortInputLeavesTheTailSilentAndSilenceIsReported() {
-        let plan = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [2], stereoPair: nil)!
+        let plan = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [2], targets: [1, 2])!
         var processor = MuffleProcessor(tuning: .defaults, sampleRate: 48_000)
         let output = TestBuffers([[9, 9, 9, 9, 9, 9]])
         let short = processor.render(input: TestBuffers([[0.1, 0.2]]), output: output, plan: plan)
@@ -255,7 +390,7 @@ final class MuffleDSPTests: XCTestCase {
     func testLeftAndRightStayIndependentUnderFullMuffle() {
         let rate = 48_000.0
         let frames = Int(rate)
-        let plan = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [2], stereoPair: (1, 2))!
+        let plan = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [2], targets: [1, 2])!
 
         // Left gets 100 Hz, right gets silence: right output must remain bit-exact zero.
         var silentRightIn = [Float](repeating: 0, count: frames * 2)
@@ -567,7 +702,7 @@ final class MuffleDSPTests: XCTestCase {
     // MARK: - Helpers
 
     private func run(_ processor: inout MuffleProcessor, interleavedStereo input: [Float]) -> ([Float], Bool) {
-        let plan = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [2], stereoPair: nil)!
+        let plan = MufflePlan.make(tapBuffers: [(0, 2)], outputChannels: [2], targets: [1, 2])!
         let inputs = TestBuffers([input])
         let outputs = TestBuffers([[Float](repeating: 0, count: input.count)])
         let result = processor.render(input: inputs, output: outputs, plan: plan)

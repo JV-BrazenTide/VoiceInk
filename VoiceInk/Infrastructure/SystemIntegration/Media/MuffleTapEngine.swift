@@ -1,3 +1,4 @@
+import AppKit
 import Atomics
 import CoreAudio
 import Foundation
@@ -127,9 +128,10 @@ private struct MuffleAudioBuffers: MuffleBufferList {
     func sampleCount(_ index: Int) -> Int { Int(list[index].mDataByteSize) / MemoryLayout<Float>.size }
 }
 
-/// A persistent global stereo process tap excluding VoiceInk, muted while read, and one private aggregate device
-/// holding the default output and the tap. While Muffle is on, its IO proc stays running and passes audio through
-/// untouched at progress 0; dictations and Test only move the muffled target.
+/// A persistent process tap on the default output's own stream (a stereo mixdown where that can't work), excluding
+/// VoiceInk and Logic Pro, muted while read, and one private aggregate device holding the default output and the tap.
+/// While Muffle is on, its IO proc stays running and passes audio through untouched at progress 0; dictations and Test
+/// only move the muffled target.
 final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
     var onFailure: ((UUID, MuffleFailure) -> Void)?
 
@@ -179,6 +181,11 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         var everRendered = false
         var ioStoppedAbnormally = false
         var ioStalled = false
+        var secondLogic = false
+        var layout = MuffleTapLayout.monoMixdown
+        var tapNote = ""
+        var logicObjects = 0
+        var knownProcesses: Set<AudioObjectID> = []
         var timer: DispatchSourceTimer?
         var listeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
 
@@ -324,11 +331,11 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
             let plan = built.state.map { String(describing: $0.plan) } ?? "none"
             if isRebuild {
                 logger.notice(
-                    "Muffle rebuilt (\(ms, privacy: .public) ms, reason: \(reason, privacy: .public), progress \(String(format: "%.3f", progress), privacy: .public), rate \(built.sampleRate, privacy: .public), plan \(plan, privacy: .public), watchdog \(built.watchdogArmed, privacy: .public))"
+                    "Muffle rebuilt (\(ms, privacy: .public) ms, reason: \(reason, privacy: .public), progress \(String(format: "%.3f", progress), privacy: .public), rate \(built.sampleRate, privacy: .public), tap \(String(describing: built.layout), privacy: .public)\(built.tapNote, privacy: .public), Logic objects \(built.logicObjects, privacy: .public), plan \(plan, privacy: .public), watchdog \(built.watchdogArmed, privacy: .public))"
                 )
             } else {
                 logger.notice(
-                    "Muffle connected (\(ms, privacy: .public) ms, reason: \(reason, privacy: .public), rate \(built.sampleRate, privacy: .public), plan \(plan, privacy: .public), watchdog \(built.watchdogArmed, privacy: .public))"
+                    "Muffle connected (\(ms, privacy: .public) ms, reason: \(reason, privacy: .public), rate \(built.sampleRate, privacy: .public), tap \(String(describing: built.layout), privacy: .public)\(built.tapNote, privacy: .public), Logic objects \(built.logicObjects, privacy: .public), plan \(plan, privacy: .public), watchdog \(built.watchdogArmed, privacy: .public))"
                 )
             }
         case .failure(let failure):
@@ -405,7 +412,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
             if state.sawNonZeroAudio.load(ordering: .relaxed) {
                 live.watchdogArmed = false
             } else if state.silentFrames.load(ordering: .relaxed) >= Int(Self.silenceWatchdogSeconds * live.sampleRate),
-                anotherProcessIsPlaying(excluding: live.ownProcess)
+                anotherProcessIsPlaying(live)
             {
                 logger.error("Muffle: the tap read only zeros for 400 ms while another app played; treating as no permission")
                 fail(.permission)
@@ -492,7 +499,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         let generation = rebuildGeneration
         queue.asyncAfter(deadline: .now() + Self.rebuildDebounce) { [weak self] in
             guard let self, generation == self.rebuildGeneration, let current = self.live else { return }
-            let forcedRebuild = current.ioStoppedAbnormally || current.ioStalled
+            let forcedRebuild = current.ioStoppedAbnormally || current.ioStalled || current.secondLogic
             switch MuffleRebuild.action(
                 hasLive: true,
                 stayConnected: self.stayConnected,
@@ -514,7 +521,8 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
             case .remove:
                 let reason = current.ioStoppedAbnormally
                     ? "abnormal IO stop during fade-out"
-                    : (current.ioStalled ? "IO proc stalled during fade-out" : "output changed during fade-out")
+                    : (current.ioStalled ? "IO proc stalled during fade-out"
+                        : (current.secondLogic ? "second Logic Pro during fade-out" : "output changed during fade-out"))
                 self.stopLive(reason: reason)
                 return
             case .rebuild:
@@ -529,7 +537,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
             let progress = current.state?.progress ?? 0
             let reason = current.ioStoppedAbnormally
                 ? "abnormal IO stop"
-                : (current.ioStalled ? "IO proc stalled" : "output changed")
+                : (current.ioStalled ? "IO proc stalled" : (current.secondLogic ? "second Logic Pro" : "output changed"))
             let startedNs = muffleNowNs()
             self.stopLive(reason: nil)
             self.start(progress: progress, reason: reason, isRebuild: true, startedNs: startedNs, retriable: true)
@@ -556,15 +564,38 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
             return .failure(failure)
         }
 
-        let description = CATapDescription(stereoGlobalTapButExcludeProcesses: [ownProcess])
-        description.name = "VoiceInk Muffle"
-        description.isPrivate = true
-        description.muteBehavior = .mutedWhenTapped
-        var tap = AudioObjectID(kAudioObjectUnknown)
-        let tapMade = AudioHardwareCreateProcessTap(description, &tap)
-        guard tapMade == noErr, tap != kAudioObjectUnknown else { return abandon(.setup("tap \(tapMade)")) }
+        let stereoPair = Self.preferredStereo(output)
+        let streamCount = Self.objects(output, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeOutput).count
+        let deviceChannels = Self.bufferChannels(output, scope: kAudioObjectPropertyScopeOutput)
+        guard var layout = MuffleTapLayout.choose(streamCount: streamCount, bufferChannels: deviceChannels, stereoPair: stereoPair)
+        else { return abandon(.setup("no output channels")) }
+        if case .stream = layout {} else {
+            live.tapNote = " (no single output stream to tap: streams \(streamCount), buffers \(deviceChannels), pair \(String(describing: stereoPair)))"
+        }
+
+        let processes = Self.processes()
+        live.knownProcesses = Set(processes.map(\.object))
+        let logic = MuffleLogic.processObjects(processes)
+        live.logicObjects = logic.count
+        var description = Self.tapDescription(layout: layout, deviceUID: outputUID, excluding: [ownProcess] + logic)
+        var made = Self.makeTap(description, channels: layout.targets.count)
+        if case .stream = layout, case .failure(let failure) = made,
+            let mixdown = MuffleTapLayout.choose(
+                streamCount: streamCount, bufferChannels: deviceChannels, stereoPair: stereoPair, byStream: false)
+        {
+            live.tapNote = " (the stream tap failed: \(failure))"
+            layout = mixdown
+            description = Self.tapDescription(layout: layout, deviceUID: outputUID, excluding: [ownProcess] + logic)
+            made = Self.makeTap(description, channels: layout.targets.count)
+        }
+        live.layout = layout
+        let tap: AudioObjectID
+        let tapFormat: AudioStreamBasicDescription
+        switch made {
+        case .success(let value): (tap, tapFormat) = value
+        case .failure(let failure): return abandon(failure)
+        }
         live.tap = tap
-        guard let tapFormat = Self.tapFormat(tap) else { return abandon(.setup("tap format unreadable")) }
 
         // The tap is added after creation so its streams can be told from the output device's own inputs by ID.
         let composition: [String: Any] = [
@@ -611,12 +642,11 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         guard usedStreams.allSatisfy({ Self.isFloat32(Self.get($0, kAudioStreamPropertyVirtualFormat, AudioStreamBasicDescription())) })
         else { return abandon(.setup("not a 32-bit float stream")) }
 
-        let stereoPair = Self.preferredStereo(output)
         guard let plan = MufflePlan.make(
             tapBuffers: tapBuffers,
             outputChannels: Self.bufferChannels(aggregate, scope: kAudioObjectPropertyScopeOutput),
-            stereoPair: stereoPair
-        ) else { return abandon(.setup("no output channels")) }
+            targets: layout.targets
+        ) else { return abandon(.setup("the tap's channels don't fit the output")) }
 
         guard let rate = Self.get(aggregate, kAudioDevicePropertyNominalSampleRate, Float64(0)), rate > 0 else {
             return abandon(.setup("sample rate unreadable"))
@@ -636,7 +666,8 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
                 tuning: tuning,
                 sampleRate: rate,
                 progress: progress,
-                muffled: muffled
+                muffled: muffled,
+                channels: plan.routes.count
             ),
             plan: plan
         )
@@ -683,6 +714,10 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
             self?.scheduleRebuild()
         }
         listen(live, tap, kAudioTapPropertyFormat) { [weak self] in self?.scheduleRebuild() }
+        listen(live, system, kAudioHardwarePropertyProcessObjectList) { [weak self, weak live] in
+            guard let self, let live else { return }
+            self.handleProcessListChange(live)
+        }
         listen(live, aggregate, kAudioDevicePropertyDeviceIsAlive) { [weak self] in
             guard Self.get(aggregate, kAudioDevicePropertyDeviceIsAlive, UInt32(0)) != 1 else { return }
             self?.scheduleRebuild()
@@ -705,9 +740,84 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         }
     }
 
-    private func anotherProcessIsPlaying(excluding own: AudioObjectID) -> Bool {
-        Self.objects(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList).contains {
-            $0 != own && Self.get($0, kAudioProcessPropertyIsRunningOutput, UInt32(0)) == 1
+    private func anotherProcessIsPlaying(_ live: Live) -> Bool {
+        let processes = Self.processes().map { process in
+            var process = process
+            process.isRunningOutput = Self.get(process.object, kAudioProcessPropertyIsRunningOutput, UInt32(0)) == 1
+            if process.isRunningOutput {
+                process.outputDevices = Self.objects(process.object, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput)
+            }
+            return process
+        }
+        return MuffleWatchdog.anotherProcessIsPlaying(processes, own: live.ownProcess, tappedDevice: live.output)
+    }
+
+    /// Acts only when a new process object carries Logic's bundle ID; any other app starting or stopping is ignored.
+    private func handleProcessListChange(_ live: Live) {
+        let objects = Self.objects(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList)
+        let known = live.knownProcesses
+        live.knownProcesses = Set(objects)
+        guard !live.secondLogic,
+            objects.contains(where: { !known.contains($0) && Self.string($0, kAudioProcessPropertyBundleID) == MuffleLogic.bundleID })
+        else { return }
+        let current = Self.processes(objects).map { process in
+            var process = process
+            if process.isLogic, let pid = Self.get(process.object, kAudioProcessPropertyPID, pid_t(0)), pid > 0 {
+                process.isLogicApp = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == MuffleLogic.bundleID
+            }
+            return process
+        }
+        let fresh = current.filter { $0.isLogic && !known.contains($0.object) }
+            .map { "\($0.object)\($0.isLogicApp ? " (app)" : " (not the app)")" }.joined(separator: ", ")
+        guard MuffleLogic.needsRebuild(known: known, current: current) else {
+            logger.notice("Muffle: Logic Pro process object \(fresh, privacy: .public) appeared; no rebuild")
+            return
+        }
+        live.secondLogic = true
+        logger.notice("Muffle: a second Logic Pro started while another runs; rebuilding to leave it out")
+        scheduleRebuild()
+    }
+
+    /// What Muffle taps: the output's own stream (or a mixdown), excluding the given process objects, and on macOS 26
+    /// Logic by bundle ID, so Core Audio leaves Logic out when it launches later or relaunches. No tap is created here.
+    static func tapDescription(layout: MuffleTapLayout, deviceUID: String, excluding processes: [AudioObjectID]) -> CATapDescription {
+        let description = switch layout {
+        case .stream(let index, _, _): CATapDescription(excludingProcesses: processes, deviceUID: deviceUID, stream: UInt(index))
+        case .stereoMixdown: CATapDescription(stereoGlobalTapButExcludeProcesses: processes)
+        case .monoMixdown: CATapDescription(monoGlobalTapButExcludeProcesses: processes)
+        }
+        description.name = "VoiceInk Muffle"
+        description.isPrivate = true
+        description.muteBehavior = .mutedWhenTapped
+        if #available(macOS 26, *) {
+            description.bundleIDs = [MuffleLogic.bundleID]
+            description.isProcessRestoreEnabled = true
+        }
+        return description
+    }
+
+    /// A tap whose format can't be read or whose channel count isn't the expected one is destroyed.
+    private static func makeTap(
+        _ description: CATapDescription, channels: Int
+    ) -> Result<(AudioObjectID, AudioStreamBasicDescription), MuffleFailure> {
+        var tap = AudioObjectID(kAudioObjectUnknown)
+        let made = AudioHardwareCreateProcessTap(description, &tap)
+        guard made == noErr, tap != kAudioObjectUnknown else { return .failure(.setup("tap \(made)")) }
+        guard let format = tapFormat(tap) else {
+            AudioHardwareDestroyProcessTap(tap)
+            return .failure(.setup("tap format unreadable"))
+        }
+        guard Int(format.mChannelsPerFrame) == channels else {
+            AudioHardwareDestroyProcessTap(tap)
+            return .failure(.setup("tap has \(format.mChannelsPerFrame) channels, expected \(channels)"))
+        }
+        return .success((tap, format))
+    }
+
+    /// Every process object with its bundle ID.
+    private static func processes(_ objects: [AudioObjectID]? = nil) -> [MuffleProcess] {
+        (objects ?? Self.objects(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList)).map {
+            MuffleProcess(object: $0, bundleID: string($0, kAudioProcessPropertyBundleID))
         }
     }
 
