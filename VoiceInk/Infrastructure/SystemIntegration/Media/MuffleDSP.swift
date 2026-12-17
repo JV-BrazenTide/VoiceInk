@@ -9,7 +9,7 @@ struct MuffleTuning: Equatable {
     var fadeInMs: Double
     var fadeOutMs: Double
 
-    static let defaults = MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 150, fadeOutMs: 450)
+    static let defaults = MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 300, fadeOutMs: 300)
     static let cutoffRange: ClosedRange<Double> = 250...1000
     static let dipRange: ClosedRange<Double> = -20...0
     static let fadeRange: ClosedRange<Double> = 100...1000
@@ -409,6 +409,66 @@ struct MuffleRebuildWindow: Equatable {
 
     mutating func reset() {
         timestamps.removeAll()
+    }
+}
+
+/// Rebuild cap plus retries of a reconnect that fails while Core Audio is still setting up a device. Only a rebuild
+/// (device change, abnormal IO stop, stalled IO proc) or a wake reconnect retries; retries don't count toward the cap.
+struct MuffleReconnect {
+    /// Seconds from the first failed try to each retry.
+    static let retryOffsets: [TimeInterval] = [0.3, 0.8, 2.0]
+
+    enum Decision: Equatable {
+        case retry(token: Int, attempt: Int, at: TimeInterval)
+        case fail(MuffleFailure)
+    }
+
+    private(set) var window = MuffleRebuildWindow()
+    private(set) var token = 0
+    private var firstFailureAt: TimeInterval?
+    private(set) var attempt = 0
+
+    static func isRetryable(_ failure: MuffleFailure) -> Bool {
+        switch failure {
+        case .setup, .ownProcessUnknown: true
+        case .permission, .multiOutput, .rebuildLimit: false
+        }
+    }
+
+    var isRetrying: Bool { firstFailureAt != nil }
+
+    /// A scheduled retry still runs only if nothing stopped or restarted the retries since.
+    func isCurrent(_ token: Int) -> Bool { isRetrying && token == self.token }
+
+    /// A device change, abnormal IO stop or stall: drops retries in progress; false past the cap.
+    mutating func rebuildRequested(at now: TimeInterval) -> Bool {
+        stop()
+        return window.recordRebuild(at: now)
+    }
+
+    /// A try failed. `retriable`: it was a rebuild, a wake reconnect, or a retry of one.
+    mutating func tryFailed(_ failure: MuffleFailure, retriable: Bool, at now: TimeInterval) -> Decision {
+        guard retriable, Self.isRetryable(failure), attempt < Self.retryOffsets.count else {
+            stop()
+            return .fail(failure)
+        }
+        let start = firstFailureAt ?? now
+        firstFailureAt = start
+        attempt += 1
+        return .retry(token: token, attempt: attempt, at: start + Self.retryOffsets[attempt - 1])
+    }
+
+    /// A try succeeded, or Muffle was turned off, slept or quit: pending retries no longer run.
+    mutating func stop() {
+        token += 1
+        firstFailureAt = nil
+        attempt = 0
+    }
+
+    /// A new connect: a fresh rebuild budget and no retries.
+    mutating func reset() {
+        stop()
+        window.reset()
     }
 }
 

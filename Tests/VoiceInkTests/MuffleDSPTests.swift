@@ -5,8 +5,8 @@ final class MuffleDSPTests: XCTestCase {
     // MARK: - Envelope and curve
 
     func testFadesTakeTheirDurationsAndStayInBounds() {
-        XCTAssertEqual(MuffleTuning.defaults, MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 150, fadeOutMs: 450))
-        for (rate, expectedIn, expectedOut) in [(44_100.0, 6_615.0, 19_845.0), (48_000.0, 7_200.0, 21_600.0)] {
+        XCTAssertEqual(MuffleTuning.defaults, MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 300, fadeOutMs: 300))
+        for (rate, expectedIn, expectedOut) in [(44_100.0, 13_230.0, 13_230.0), (48_000.0, 14_400.0, 14_400.0)] {
             var envelope = MuffleEnvelope(tuning: .defaults, sampleRate: rate, muffled: true)
             var previous = 0.0
             var steps = 0
@@ -65,8 +65,8 @@ final class MuffleDSPTests: XCTestCase {
 
     func testMidFadeReversalsAreContinuous() {
         let rate = 48_000.0
-        let inStep = 1 / (0.150 * rate)
-        let outStep = 1 / (0.450 * rate)
+        let inStep = 1 / (0.300 * rate)
+        let outStep = 1 / (0.300 * rate)
         for stopAt in [0.25, 0.50, 0.75] {
             var processor = MuffleProcessor(tuning: .defaults, sampleRate: rate, muffled: true)
             var n = 0
@@ -104,7 +104,7 @@ final class MuffleDSPTests: XCTestCase {
         processor.muffled = true
         _ = processor.next(0, 0)
         XCTAssertGreaterThan(processor.progress, low)
-        XCTAssertEqual(processor.progress - low, 1 / (0.150 * 48_000), accuracy: 1e-12)
+        XCTAssertEqual(processor.progress - low, 1 / (0.300 * 48_000), accuracy: 1e-12)
     }
 
     // MARK: - Filter
@@ -589,6 +589,87 @@ final class MuffleDSPTests: XCTestCase {
             }
         }
         return 10 * log10(sumOut / sumIn)
+    }
+
+    // MARK: - Reconnect retries
+
+    func testOnlySetupAndUnknownProcessFailuresRetryAndOnlyFromARebuildOrWake() {
+        XCTAssertTrue(MuffleReconnect.isRetryable(.setup("tap 0")))
+        XCTAssertTrue(MuffleReconnect.isRetryable(.ownProcessUnknown))
+        XCTAssertFalse(MuffleReconnect.isRetryable(.permission))
+        XCTAssertFalse(MuffleReconnect.isRetryable(.multiOutput))
+        XCTAssertFalse(MuffleReconnect.isRetryable(.rebuildLimit))
+
+        var reconnect = MuffleReconnect()
+        XCTAssertEqual(reconnect.tryFailed(.permission, retriable: true, at: 5), .fail(.permission))
+        XCTAssertEqual(reconnect.tryFailed(.multiOutput, retriable: true, at: 5), .fail(.multiOutput))
+        XCTAssertEqual(reconnect.tryFailed(.setup("tap 0"), retriable: false, at: 5), .fail(.setup("tap 0")), "launch or toggle")
+        XCTAssertFalse(reconnect.isRetrying)
+
+        guard case .retry = reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 5) else { return XCTFail() }
+        XCTAssertEqual(reconnect.tryFailed(.permission, retriable: true, at: 5.4), .fail(.permission), "permission mid-retry shows at once")
+        XCTAssertFalse(reconnect.isRetrying)
+    }
+
+    func testRetriesRunAtTheirOffsetsFromTheFirstFailureThenGiveUp() {
+        XCTAssertEqual(MuffleReconnect.retryOffsets, [0.3, 0.8, 2.0])
+        var reconnect = MuffleReconnect()
+        let token = reconnect.token
+        XCTAssertEqual(reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 10), .retry(token: token, attempt: 1, at: 10.3))
+        XCTAssertEqual(reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 10.45), .retry(token: token, attempt: 2, at: 10.8))
+        XCTAssertEqual(reconnect.tryFailed(.ownProcessUnknown, retriable: true, at: 10.95), .retry(token: token, attempt: 3, at: 12.0))
+        XCTAssertTrue(reconnect.isCurrent(token))
+        XCTAssertEqual(reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 12.15), .fail(.setup("tap 0")))
+        XCTAssertFalse(reconnect.isRetrying)
+        XCTAssertFalse(reconnect.isCurrent(token))
+        XCTAssertEqual(reconnect.attempt, 0)
+    }
+
+    func testRetriesDontCountTowardTheRebuildCap() {
+        var reconnect = MuffleReconnect()
+        XCTAssertTrue(reconnect.rebuildRequested(at: 0))
+        for t in [0.2, 0.5, 1.0] {
+            guard case .retry = reconnect.tryFailed(.setup("tap 0"), retriable: true, at: t) else { return XCTFail() }
+        }
+        XCTAssertEqual(reconnect.window.timestamps, [0], "one device change is one rebuild")
+        XCTAssertTrue(reconnect.rebuildRequested(at: 3))
+        XCTAssertTrue(reconnect.rebuildRequested(at: 4))
+        XCTAssertFalse(reconnect.rebuildRequested(at: 5), "a fourth device change within 60 s still hits the cap")
+    }
+
+    func testANewDeviceChangeDuringRetriesStartsThemOver() {
+        var reconnect = MuffleReconnect()
+        XCTAssertTrue(reconnect.rebuildRequested(at: 0))
+        _ = reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 0.1)
+        guard case .retry(let oldToken, 2, _) = reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 0.5) else {
+            return XCTFail()
+        }
+
+        XCTAssertTrue(reconnect.rebuildRequested(at: 1.0))
+        XCTAssertFalse(reconnect.isCurrent(oldToken), "the old schedule's pending try no longer runs")
+        XCTAssertEqual(
+            reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 1.2),
+            .retry(token: reconnect.token, attempt: 1, at: 1.5),
+            "the schedule restarts from the newest failure"
+        )
+    }
+
+    func testTurningOffQuittingSleepingOrReconnectingStopsRetries() {
+        // Off and sleep reach the engine as disconnect, quit as shutDown; both call stop(). A new connect calls reset().
+        for stopRetries in [{ (r: inout MuffleReconnect) in r.stop() }, { (r: inout MuffleReconnect) in r.reset() }] {
+            var reconnect = MuffleReconnect()
+            XCTAssertTrue(reconnect.rebuildRequested(at: 0))
+            guard case .retry(let token, _, _) = reconnect.tryFailed(.setup("tap 0"), retriable: true, at: 0.1) else {
+                return XCTFail()
+            }
+            stopRetries(&reconnect)
+            XCTAssertFalse(reconnect.isRetrying)
+            XCTAssertFalse(reconnect.isCurrent(token))
+        }
+        var reconnect = MuffleReconnect()
+        XCTAssertTrue(reconnect.rebuildRequested(at: 0))
+        reconnect.reset()
+        XCTAssertEqual(reconnect.window.timestamps, [], "a new connect gets a fresh rebuild budget")
     }
 }
 

@@ -402,7 +402,7 @@ final class MuffleAudioControllerTests: XCTestCase {
     func testSliderValuesPersistReachTheEngineAndResetRestoresDefaults() {
         let defaults = freshDefaults()
         let r = rig(defaults: defaults)
-        XCTAssertEqual(r.controller.tuning, MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 150, fadeOutMs: 450))
+        XCTAssertEqual(r.controller.tuning, MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 300, fadeOutMs: 300))
         XCTAssertEqual(r.controller.tuning, .defaults)
 
         let tuned = MuffleTuning(cutoffHz: 600, dipDB: -15, fadeInMs: 200, fadeOutMs: 800)
@@ -413,7 +413,7 @@ final class MuffleAudioControllerTests: XCTestCase {
         XCTAssertEqual(rig(defaults: defaults).controller.tuning, tuned, "read back from preferences")
 
         r.controller.resetTuning()
-        XCTAssertEqual(r.controller.tuning, MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 150, fadeOutMs: 450))
+        XCTAssertEqual(r.controller.tuning, MuffleTuning(cutoffHz: 350, dipDB: -10, fadeInMs: 300, fadeOutMs: 300))
         XCTAssertEqual(rig(defaults: defaults).controller.tuning, .defaults)
     }
 

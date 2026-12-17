@@ -145,7 +145,9 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
     private var stayConnected = false
     private var muffled = false
     private var currentSessionID: UUID?
-    private var rebuildWindow = MuffleRebuildWindow()
+    private var reconnect = MuffleReconnect()
+    private var retryProgress = 0.0
+    private var watchingOutputForRetries = false
     private var rebuildGeneration = 0
     private var tuning = MuffleTuning.defaults
     private var live: Live?
@@ -194,7 +196,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
             stayConnected = true
             currentSessionID = sessionID
             self.tuning = clamped
-            rebuildWindow.reset()
+            reconnect.reset()
 
             if let live, let state = live.state, isHealthy(live, state: state, now: Self.now()) {
                 live.disconnectAfterGlide = false
@@ -213,7 +215,8 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
             if live != nil {
                 stopLive(reason: "replace unhealthy connection")
             }
-            start(progress: 0, reason: reason, isRebuild: false, startedNs: muffleNowNs())
+            // Wake can land while Core Audio is still bringing devices back.
+            start(progress: 0, reason: reason, isRebuild: false, startedNs: muffleNowNs(), retriable: reason == "wake")
         }
     }
 
@@ -236,6 +239,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
             stayConnected = false
             muffled = false
             currentSessionID = nil
+            reconnect.stop()
             guard let live else { return }
             let progress = live.state?.progress ?? 0
             if afterGlide, let state = live.state, progress > 0, !live.ioStoppedAbnormally, !live.ioStalled {
@@ -259,6 +263,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
             stayConnected = false
             muffled = false
             currentSessionID = nil
+            reconnect.stop()
             stopLive(reason: "quit")
             done.signal()
         }
@@ -300,9 +305,11 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         live.timer?.schedule(deadline: .now() + interval, repeating: interval)
     }
 
-    private func start(progress: Double, reason: String, isRebuild: Bool, startedNs: UInt64) {
+    private func start(progress: Double, reason: String, isRebuild: Bool, startedNs: UInt64, retriable: Bool = false) {
         switch build(progress: progress) {
         case .success(let built):
+            let reason = reconnect.attempt > 0 ? "\(reason), retry \(reconnect.attempt)" : reason
+            reconnect.stop()
             live = built
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now() + Self.monitorPollInterval, repeating: Self.monitorPollInterval)
@@ -325,7 +332,46 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
                 )
             }
         case .failure(let failure):
-            fail(failure)
+            switch reconnect.tryFailed(failure, retriable: retriable, at: Self.now()) {
+            case .fail(let failure):
+                fail(failure)
+            case .retry(let token, let attempt, let at):
+                retryProgress = progress
+                watchOutputWhileRetrying()
+                let wait = max(0, at - Self.now())
+                logger.warning(
+                    "Muffle retry \(attempt, privacy: .public)/\(MuffleReconnect.retryOffsets.count, privacy: .public) in \(String(format: "%.2f", wait), privacy: .public) s (reason: \(reason, privacy: .public), failure: \(String(describing: failure), privacy: .public))"
+                )
+                queue.asyncAfter(deadline: .now() + wait) { [weak self] in
+                    guard let self, self.reconnect.isCurrent(token), self.stayConnected, self.live == nil else { return }
+                    self.start(
+                        progress: progress, reason: reason, isRebuild: isRebuild, startedNs: muffleNowNs(), retriable: true
+                    )
+                }
+            }
+        }
+    }
+
+    /// While retrying there is no live connection and so no listeners; a new output change starts the retries over.
+    private func watchOutputWhileRetrying() {
+        guard !watchingOutputForRetries else { return }
+        watchingOutputForRetries = true
+        var address = Self.address(kAudioHardwarePropertyDefaultOutputDevice)
+        // Never removed: the engine lives as long as the app, and the handler ignores changes when not retrying.
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue) { [weak self] _, _ in
+            guard let self, self.reconnect.isRetrying else { return }
+            let token = self.reconnect.token
+            self.queue.asyncAfter(deadline: .now() + Self.rebuildDebounce) { [weak self] in
+                guard let self, self.reconnect.isCurrent(token), self.stayConnected, self.live == nil else { return }
+                guard self.reconnect.rebuildRequested(at: Self.now()) else {
+                    self.fail(.rebuildLimit)
+                    return
+                }
+                self.start(
+                    progress: self.retryProgress, reason: "output changed while retrying", isRebuild: true,
+                    startedNs: muffleNowNs(), retriable: true
+                )
+            }
         }
     }
 
@@ -475,7 +521,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
                 break
             }
 
-            guard self.rebuildWindow.recordRebuild(at: Self.now()) else {
+            guard self.reconnect.rebuildRequested(at: Self.now()) else {
                 self.fail(.rebuildLimit)
                 return
             }
@@ -486,7 +532,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
                 : (current.ioStalled ? "IO proc stalled" : "output changed")
             let startedNs = muffleNowNs()
             self.stopLive(reason: nil)
-            self.start(progress: progress, reason: reason, isRebuild: true, startedNs: startedNs)
+            self.start(progress: progress, reason: reason, isRebuild: true, startedNs: startedNs, retriable: true)
         }
     }
 
