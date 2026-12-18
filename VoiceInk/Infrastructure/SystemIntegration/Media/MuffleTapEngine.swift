@@ -10,12 +10,16 @@ enum MuffleFailure: Error, Equatable {
     case ownProcessUnknown
     case rebuildLimit
     case setup(String)
+    /// A connection's own `prti` didn't read 1, so another app's recording can't be seen. Muffle keeps working.
+    case captureUndetectable
 }
 
 /// What MuffleAudioController drives; a fake stands in for it in tests.
 protocol MuffleEngine: AnyObject {
     /// Called on the main queue with the failing connection's session ID.
     var onFailure: ((UUID, MuffleFailure) -> Void)? { get set }
+    /// Called on the main queue once per new connection with VoiceInk's own `prti` (nil: unreadable); 1 is correct.
+    var onCaptureSelfCheck: ((UInt32?) -> Void)? { get set }
     /// Connect (tap, aggregate, IO proc) and stay connected passing audio through untouched.
     func connect(sessionID: UUID, tuning: MuffleTuning, reason: String)
     /// Move the muffled target on the live IO proc, updating tuning if needed. Never builds or tears down.
@@ -134,6 +138,7 @@ private struct MuffleAudioBuffers: MuffleBufferList {
 /// only move the muffled target.
 final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
     var onFailure: ((UUID, MuffleFailure) -> Void)?
+    var onCaptureSelfCheck: ((UInt32?) -> Void)?
 
     private static let silenceWatchdogSeconds = 0.4
     private static let rebuildDebounce = 0.1
@@ -182,6 +187,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         var ioStoppedAbnormally = false
         var ioStalled = false
         var secondLogic = false
+        var selfCheckDue: TimeInterval?
         var layout = MuffleTapLayout.monoMixdown
         var tapNote = ""
         var logicObjects = 0
@@ -406,6 +412,19 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
             logger.warning("Muffle: IO proc stalled; scheduling rebuild")
             scheduleRebuild()
             return
+        }
+
+        // Only once the IO proc rendered within this tick, so the tap is being read; a stall rebuilds and checks anew.
+        if let due = live.selfCheckDue, now >= due, live.lastRenderSeenAt == now {
+            live.selfCheckDue = nil
+            let prti = Self.get(live.ownProcess, MuffleCapture.tapInputSelector, UInt32(0))
+            let read = prti.map(String.init) ?? "unreadable"
+            if prti == 1 {
+                logger.notice("Muffle: capture self-check passed (own prti \(read, privacy: .public))")
+            } else {
+                logger.error("Muffle: capture self-check failed (own prti \(read, privacy: .public)); another app's recording can't be seen")
+            }
+            DispatchQueue.main.async { [weak self] in self?.onCaptureSelfCheck?(prti) }
         }
 
         if live.watchdogArmed {
@@ -687,6 +706,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         guard started == noErr else { return abandon(.setup("start \(started)")) }
         live.procStarted = true
         live.lastRenderSeenAt = Self.now()
+        live.selfCheckDue = live.lastRenderSeenAt + MuffleCapture.selfCheckDelay
 
         // The question, if asked, is answered by now.
         switch MufflePermission.preflight() {
@@ -818,13 +838,13 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
 
     // MARK: - Core Audio helpers
 
-    private static func address(
+    static func address(
         _ selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
     ) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
     }
 
-    private static func get<T: BitwiseCopyable>(
+    static func get<T: BitwiseCopyable>(
         _ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
         scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, _ initial: T
     ) -> T? {
@@ -834,7 +854,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr ? value : nil
     }
 
-    private static func objects(
+    static func objects(
         _ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
         scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
     ) -> [AudioObjectID] {
@@ -846,7 +866,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         return ids
     }
 
-    private static func string(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+    static func string(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
         var address = address(selector)
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         var value: Unmanaged<CFString>?
@@ -854,7 +874,7 @@ final class MuffleTapEngine: MuffleEngine, @unchecked Sendable {
         return value.takeRetainedValue() as String
     }
 
-    private static func ownProcessObject() -> AudioObjectID? {
+    static func ownProcessObject() -> AudioObjectID? {
         var address = address(kAudioHardwarePropertyTranslatePIDToProcessObject)
         var pid = getpid()
         var object = AudioObjectID(kAudioObjectUnknown)

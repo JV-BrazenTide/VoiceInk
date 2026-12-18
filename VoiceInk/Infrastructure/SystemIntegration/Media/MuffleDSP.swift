@@ -480,7 +480,7 @@ struct MuffleReconnect {
     static func isRetryable(_ failure: MuffleFailure) -> Bool {
         switch failure {
         case .setup, .ownProcessUnknown: true
-        case .permission, .multiOutput, .rebuildLimit: false
+        case .permission, .multiOutput, .rebuildLimit, .captureUndetectable: false
         }
     }
 

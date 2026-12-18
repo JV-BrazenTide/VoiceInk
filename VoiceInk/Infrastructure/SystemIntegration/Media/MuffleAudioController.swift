@@ -9,6 +9,7 @@ import Foundation
 final class MuffleAudioController: ObservableObject {
     static let shared = MuffleAudioController(
         engine: MuffleTapEngine(),
+        capture: MuffleCaptureDetector(),
         defaults: .standard,
         siblings: [
             Sibling(
@@ -40,10 +41,12 @@ final class MuffleAudioController: ObservableObject {
             defaults.set(isMuffleEnabled, forKey: Self.enabledKey)
             if isMuffleEnabled {
                 siblings.forEach { $0.turnOff() }
-                if !isConnected {
+                if !startWatchingCapture(), !isConnected {
                     connect(sessionID: UUID(), reason: "enabled")
                 }
             } else {
+                stopWatchingCapture()
+                notifiedUndetectable = false
                 cancelPreview()
                 releaseTask?.cancel()
                 releaseTask = nil
@@ -66,8 +69,11 @@ final class MuffleAudioController: ObservableObject {
     }
 
     @Published private(set) var isPreviewing = false
+    /// Muffle is on but disconnected while another app records the Mac's sound.
+    @Published private(set) var isPausedForCapture = false
 
     private let engine: MuffleEngine
+    private let capture: MuffleCaptureWatching
     private let defaults: UserDefaults
     private let siblings: [Sibling]
     private let resumeDelay: () -> Double
@@ -79,9 +85,12 @@ final class MuffleAudioController: ObservableObject {
     private var notifiedSession: UUID?
     private var releaseTask: Task<Void, Never>?
     private var previewTask: Task<Void, Never>?
+    private var captureRun: UUID?
+    private var notifiedUndetectable = false
 
     init(
         engine: MuffleEngine,
+        capture: MuffleCaptureWatching,
         defaults: UserDefaults,
         siblings: [Sibling],
         resumeDelay: @escaping () -> Double,
@@ -91,6 +100,7 @@ final class MuffleAudioController: ObservableObject {
         connectOnLaunch: Bool = true
     ) {
         self.engine = engine
+        self.capture = capture
         self.defaults = defaults
         self.siblings = siblings
         self.resumeDelay = resumeDelay
@@ -99,6 +109,7 @@ final class MuffleAudioController: ObservableObject {
         tuning = MuffleTuning(defaults: defaults)
 
         engine.onFailure = { [weak self] sessionID, failure in self?.engineFailed(sessionID, failure) }
+        engine.onCaptureSelfCheck = { [weak self] prti in self?.captureSelfChecked(prti) }
         for sibling in siblings {
             // dropFirst: launch never flips a stored setting; Recorder skips Mute while Muffle is on.
             sibling.isOn.dropFirst().filter { $0 }.sink { [weak self] _ in self?.isMuffleEnabled = false }
@@ -114,13 +125,13 @@ final class MuffleAudioController: ObservableObject {
             .sink { [weak self] _ in self?.handleWillTerminate() }
             .store(in: &cancellables)
 
-        if connectOnLaunch && isMuffleEnabled {
+        if connectOnLaunch && isMuffleEnabled && !startWatchingCapture() {
             connect(sessionID: UUID(), reason: "launch")
         }
     }
 
     func startMuffle(sessionID: UUID) {
-        guard isMuffleEnabled else { return }
+        guard isMuffleEnabled, !isPausedForCapture else { return }
         engage(sessionID, reason: "dictation")
     }
 
@@ -141,7 +152,7 @@ final class MuffleAudioController: ObservableObject {
 
     /// Glide in, hold, glide out over whatever is playing, without dictating.
     func preview() {
-        guard isMuffleEnabled, activeSession == nil, !isPreviewing else { return }
+        guard isMuffleEnabled, !isPausedForCapture, activeSession == nil, !isPreviewing else { return }
         let sessionID = UUID()
         cancelPreview()
         isPreviewing = true
@@ -195,6 +206,16 @@ final class MuffleAudioController: ObservableObject {
     }
 
     private func handleWillSleep() {
+        disconnectNow(reason: "sleep")
+    }
+
+    private func handleDidWake() {
+        guard isMuffleEnabled, !isPausedForCapture, !isConnected else { return }
+        connect(sessionID: UUID(), reason: "wake")
+    }
+
+    /// No glide: a dictation's muffle ends at once.
+    private func disconnectNow(reason: String) {
         cancelPreview()
         releaseTask?.cancel()
         releaseTask = nil
@@ -202,15 +223,49 @@ final class MuffleAudioController: ObservableObject {
         connectionSessionID = nil
         guard isConnected else { return }
         isConnected = false
-        engine.disconnect(afterGlide: false, reason: "sleep")
+        engine.disconnect(afterGlide: false, reason: reason)
     }
 
-    private func handleDidWake() {
-        guard isMuffleEnabled, !isConnected else { return }
-        connect(sessionID: UUID(), reason: "wake")
+    /// True when another app is recording, so the caller must not connect.
+    private func startWatchingCapture() -> Bool {
+        let run = UUID()
+        captureRun = run
+        let capturer = capture.start { [weak self] capturer in
+            guard let self, self.captureRun == run else { return }
+            self.captureChanged(capturer)
+        }
+        isPausedForCapture = capturer != nil
+        return isPausedForCapture
+    }
+
+    private func stopWatchingCapture() {
+        guard captureRun != nil else { return }
+        captureRun = nil
+        capture.stop()
+        isPausedForCapture = false
+    }
+
+    private func captureChanged(_ capturer: String?) {
+        if let capturer {
+            guard !isPausedForCapture else { return }
+            isPausedForCapture = true
+            disconnectNow(reason: "another app is recording system audio (\(capturer))")
+        } else {
+            guard isPausedForCapture else { return }
+            isPausedForCapture = false
+            guard isMuffleEnabled, !isConnected else { return }
+            connect(sessionID: UUID(), reason: "recording ended")
+        }
+    }
+
+    private func captureSelfChecked(_ prti: UInt32?) {
+        guard prti != 1, isMuffleEnabled, !notifiedUndetectable else { return }
+        notifiedUndetectable = true
+        notify(.captureUndetectable)
     }
 
     private func handleWillTerminate() {
+        stopWatchingCapture()
         cancelPreview()
         releaseTask?.cancel()
         releaseTask = nil
@@ -248,6 +303,7 @@ final class MuffleAudioController: ObservableObject {
         case .ownProcessUnknown: title = String(localized: "Muffle couldn't start: VoiceInk isn't known to Core Audio yet")
         case .rebuildLimit: title = String(localized: "Muffle stopped: the output device kept changing")
         case .setup(let detail): title = String(format: String(localized: "Muffle couldn't start (%@)"), detail)
+        case .captureUndetectable: title = String(localized: "Muffle can't tell when another app records sound")
         }
         NotificationManager.shared.showNotification(
             title: title,

@@ -13,6 +13,8 @@ struct MuffleMenuBarItem: View {
     }
 
     var body: some View {
-        Toggle("Muffle Audio", isOn: $muffle.isMuffleEnabled)
+        Toggle(isOn: $muffle.isMuffleEnabled) {
+            muffle.isPausedForCapture ? Text("Muffle Audio (paused while another app records)") : Text("Muffle Audio")
+        }
     }
 }

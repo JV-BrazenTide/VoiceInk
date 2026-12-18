@@ -14,7 +14,7 @@ struct MuffleAudioSettingsRows: View {
     }
 
     var body: some View {
-        LabeledContent("Muffle Audio While Recording") {
+        LabeledContent {
             HStack(spacing: 6) {
                 Button {
                     muffle.preview()
@@ -25,10 +25,19 @@ struct MuffleAudioSettingsRows: View {
                         .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.borderless)
-                .disabled(!muffle.isMuffleEnabled || muffle.isPreviewing)
+                .disabled(!muffle.isMuffleEnabled || muffle.isPreviewing || muffle.isPausedForCapture)
                 .help("Test")
 
                 SettingsSwitch(isOn: $muffle.isMuffleEnabled)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Muffle Audio While Recording")
+                if muffle.isPausedForCapture {
+                    Text("Paused while another app records")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
 

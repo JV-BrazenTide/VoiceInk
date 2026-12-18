@@ -15,6 +15,7 @@ final class MuffleAudioControllerTests: XCTestCase {
         }
 
         var onFailure: ((UUID, MuffleFailure) -> Void)?
+        var onCaptureSelfCheck: ((UInt32?) -> Void)?
         var events: [Event] = []
         var connectionSessions: [UUID] = []
         var tunings: [MuffleTuning] = []
@@ -39,9 +40,34 @@ final class MuffleAudioControllerTests: XCTestCase {
         }
     }
 
+    private final class FakeCapture: MuffleCaptureWatching {
+        /// Who a read finds recording right now.
+        var capturer: String?
+        var starts = 0
+        var stops = 0
+        /// Kept after stop, so a late change from a stopped run can be sent.
+        private var onChange: ((String?) -> Void)?
+
+        func start(onChange: @escaping (String?) -> Void) -> String? {
+            starts += 1
+            self.onChange = onChange
+            return capturer
+        }
+
+        func stop() {
+            stops += 1
+        }
+
+        func send(_ capturer: String?) {
+            self.capturer = capturer
+            onChange?(capturer)
+        }
+    }
+
     private struct Rig {
         let controller: MuffleAudioController
         let engine: FakeEngine
+        let capture: FakeCapture
         let mute: CurrentValueSubject<Bool, Never>
         let pause: CurrentValueSubject<Bool, Never>
         let willSleep: PassthroughSubject<Void, Never>
@@ -62,11 +88,14 @@ final class MuffleAudioControllerTests: XCTestCase {
     }
 
     private func rig(
-        defaults: UserDefaults? = nil, enabled: Bool = true, mute: Bool = false, pause: Bool = false, delay: Double = 0
+        defaults: UserDefaults? = nil, enabled: Bool = true, mute: Bool = false, pause: Bool = false, delay: Double = 0,
+        capturing: String? = nil
     ) -> Rig {
         let defaults = defaults ?? freshDefaults()
         if enabled { defaults.set(true, forKey: MuffleAudioController.enabledKey) }
         let engine = FakeEngine()
+        let capture = FakeCapture()
+        capture.capturer = capturing
         let muteSubject = CurrentValueSubject<Bool, Never>(mute)
         let pauseSubject = CurrentValueSubject<Bool, Never>(pause)
         let sleepSubject = PassthroughSubject<Void, Never>()
@@ -74,6 +103,7 @@ final class MuffleAudioControllerTests: XCTestCase {
         var notices: [MuffleFailure] = []
         let controller = MuffleAudioController(
             engine: engine,
+            capture: capture,
             defaults: defaults,
             siblings: [
                 .init(isOn: muteSubject.eraseToAnyPublisher(), turnOff: { muteSubject.send(false) }),
@@ -87,6 +117,7 @@ final class MuffleAudioControllerTests: XCTestCase {
         return Rig(
             controller: controller,
             engine: engine,
+            capture: capture,
             mute: muteSubject,
             pause: pauseSubject,
             willSleep: sleepSubject,
@@ -490,5 +521,131 @@ final class MuffleAudioControllerTests: XCTestCase {
             .connect(reason: "enabled"),
             .setMuffled(true),
         ])
+    }
+
+    // MARK: - Another app recording the Mac's sound
+
+    private static let sck = "ScreenCaptureKit (replayd)"
+    private static let dropSCK = FakeEngine.Event.disconnect(
+        afterGlide: false, reason: "another app is recording system audio (ScreenCaptureKit (replayd))")
+
+    func testCaptureDropsWithoutGlideAndLeavesTheSettingOn() {
+        let r = rig()
+        XCTAssertEqual(r.capture.starts, 1)
+        r.controller.startMuffle(sessionID: UUID())
+        r.capture.send(Self.sck)
+        XCTAssertEqual(r.engine.events, [.connect(reason: "launch"), .setMuffled(true), Self.dropSCK])
+        XCTAssertTrue(r.controller.isPausedForCapture)
+        XCTAssertTrue(r.controller.isMuffleEnabled)
+        XCTAssertTrue(UserDefaults(suiteName: Self.suiteName)!.bool(forKey: MuffleAudioController.enabledKey))
+
+        r.capture.send(nil)
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"), .setMuffled(true), Self.dropSCK, .connect(reason: "recording ended"),
+        ])
+        XCTAssertFalse(r.controller.isPausedForCapture)
+        XCTAssertEqual(r.notices(), [])
+    }
+
+    func testDuringCaptureDictationTestAndWakeDontConnect() {
+        let r = rig()
+        r.capture.send(Self.sck)
+        let a = UUID()
+        r.controller.startMuffle(sessionID: a)
+        r.controller.stopMuffle(sessionID: a)
+        r.controller.preview()
+        XCTAssertFalse(r.controller.isPreviewing)
+        r.willSleep.send()
+        r.didWake.send()
+        XCTAssertEqual(r.engine.events, [.connect(reason: "launch"), Self.dropSCK])
+
+        // A failed connection's retry-on-next-use doesn't connect during capture either.
+        r.capture.send(nil)
+        r.engine.onFailure?(r.engine.connectionSessions[1], .rebuildLimit)
+        r.capture.send(Self.sck)
+        r.controller.startMuffle(sessionID: UUID())
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"), Self.dropSCK, .connect(reason: "recording ended"),
+        ])
+    }
+
+    func testMuffleTurnedOnOrLaunchedDuringCaptureWaitsAndOffStopsWatching() {
+        let launched = rig(capturing: Self.sck)
+        XCTAssertEqual(launched.engine.events, [])
+        XCTAssertTrue(launched.controller.isPausedForCapture)
+
+        let r = rig(enabled: false, capturing: Self.sck)
+        XCTAssertEqual(r.capture.starts, 0, "nothing is watched while Muffle is off")
+        r.controller.isMuffleEnabled = true
+        XCTAssertEqual(r.capture.starts, 1)
+        XCTAssertTrue(r.controller.isPausedForCapture)
+        XCTAssertEqual(r.engine.events, [])
+
+        r.capture.send(nil)
+        XCTAssertEqual(r.engine.events, [.connect(reason: "recording ended")])
+
+        r.controller.isMuffleEnabled = false
+        XCTAssertEqual(r.capture.stops, 1)
+        XCTAssertFalse(r.controller.isPausedForCapture)
+        // A change from the stopped run is ignored.
+        r.capture.send(Self.sck)
+        r.capture.send(nil)
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "recording ended"), .disconnect(afterGlide: true, reason: "disabled"),
+        ])
+    }
+
+    func testTurningMuffleOffWhilePausedClearsThePause() {
+        let r = rig()
+        r.capture.send(Self.sck)
+        r.controller.isMuffleEnabled = false
+        XCTAssertFalse(r.controller.isPausedForCapture)
+        XCTAssertEqual(r.engine.events, [.connect(reason: "launch"), Self.dropSCK], "already disconnected")
+        r.capture.capturer = nil
+        r.controller.isMuffleEnabled = true
+        XCTAssertEqual(r.engine.events.last, .connect(reason: "enabled"))
+    }
+
+    /// CleanShot X on 2026-12-17: 0.8 s on, 0.3 s off, 11.1 s on, polled every 100 ms.
+    func testCleanShotSequenceDropsOnceAndReconnectsTwoSecondsAfterTheEnd() {
+        let r = rig()
+        var watch = MuffleCaptureWatch()
+        var resumedAt: Double?
+        let replayd = MuffleCapturer(object: 184, name: Self.sck)
+        for tick in -5...160 {
+            let t = Double(tick) / 10
+            let on = (0..<0.8).contains(t) || (1.1..<12.2).contains(t)
+            switch watch.poll(at: t, own: 202, read: { _ in on ? [replayd] : [] }) {
+            case .drop(let name)?: r.capture.send(name)
+            case .resume?: resumedAt = t; r.capture.send(nil)
+            case nil: break
+            }
+        }
+        XCTAssertEqual(r.engine.events, [
+            .connect(reason: "launch"), Self.dropSCK, .connect(reason: "recording ended"),
+        ])
+        let last = 12.1
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(resumedAt), last + 2 - 1e-9)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(resumedAt), last + 2 + 0.1 + 1e-9)
+    }
+
+    func testSelfCheckShowsTheMessageUnlessOwnPrtiReadsOne() {
+        let r = rig()
+        r.engine.onCaptureSelfCheck?(1)
+        XCTAssertEqual(r.notices(), [])
+        r.engine.onCaptureSelfCheck?(0)
+        XCTAssertEqual(r.notices(), [.captureUndetectable])
+        r.engine.onCaptureSelfCheck?(nil)
+        XCTAssertEqual(r.notices(), [.captureUndetectable], "once while Muffle stays on")
+        XCTAssertEqual(r.engine.events, [.connect(reason: "launch")], "Muffle keeps working")
+
+        r.controller.isMuffleEnabled = false
+        r.controller.isMuffleEnabled = true
+        r.engine.onCaptureSelfCheck?(nil)
+        XCTAssertEqual(r.notices(), [.captureUndetectable, .captureUndetectable], "missing selector")
+
+        let other = rig()
+        other.engine.onCaptureSelfCheck?(nil)
+        XCTAssertEqual(other.notices(), [.captureUndetectable])
     }
 }
