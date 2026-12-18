@@ -75,7 +75,7 @@ class AIEnhancementService: ObservableObject {
         guard let provider = configuration.provider else { return false }
 
         if provider == .voiceInkRefine {
-            // Must reach enhance() and fail there, not be skipped without a message.
+            // A missing model must reach enhance() and fail there, not be skipped without a message.
             return true
         }
 
@@ -86,8 +86,8 @@ class AIEnhancementService: ObservableObject {
         }
 
         if provider == .custom {
-            guard let modelName = configuration.modelName else { return false }
-            return CustomAIProviderManager.shared.requestConfiguration(forModel: modelName) != nil
+            // A deleted model must fail in the request, not be skipped without a message.
+            return configuration.modelName != nil
         }
 
         return APIKeyManager.shared.hasAPIKey(forProvider: provider.rawValue)
@@ -318,6 +318,13 @@ class AIEnhancementService: ObservableObject {
         var didUpdateModes = false
 
         for index in updatedConfigurations.indices {
+            if updatedConfigurations[index].selectedAIProvider == AIProvider.voiceInkRefine.rawValue,
+                updatedConfigurations[index].selectedAIModel?.isEmpty ?? true
+            {
+                updatedConfigurations[index].selectedAIModel = VoiceInkRefineService.defaultModelName
+                didUpdateModes = true
+            }
+
             let selectedPrompt = updatedConfigurations[index].selectedPrompt
             let hasInvalidPrompt = selectedPrompt.map { !availablePromptIds.contains($0) } ?? false
             let hasMissingPrompt = selectedPrompt == nil

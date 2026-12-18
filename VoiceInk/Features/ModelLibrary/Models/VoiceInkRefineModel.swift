@@ -5,9 +5,6 @@ enum VoiceInkRefineModel: String, CaseIterable, Identifiable, Sendable {
     case mini = "VoiceInk Refine Mini"
     case v1 = "VoiceInk Refine V1"
 
-    // The fork offers no local cleanup model; the definitions stay to keep upstream merges small.
-    static let allCases: [VoiceInkRefineModel] = []
-
     typealias ModelFile = VoiceInkRefineModelDownloader.ModelFile
 
     var id: String { rawValue }

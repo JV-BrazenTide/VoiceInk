@@ -207,7 +207,7 @@ enum ModeRuntimeResolver {
             guard let provider = AIProvider(rawValue: providerName) else {
                 return nil
             }
-            // Never connected, but kept so the mode reports that local cleanup was removed.
+            // Kept when nothing is downloaded, so the mode reports its missing model.
             if provider == .voiceInkRefine { return provider }
             return aiService.connectedProviders.contains(provider) ? provider : nil
         }
@@ -230,15 +230,14 @@ enum ModeRuntimeResolver {
             return VoiceInkRefineService.resolvedModelName(configuredModelName)
         }
 
-        let models = aiService.availableModels(for: provider)
+        // Kept even when the provider no longer lists it, so it fails by name instead of being swapped.
         if let configuredModelName,
-            !configuredModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            (provider.supportsCustomModelID || models.isEmpty || models.contains(configuredModelName))
+            !configuredModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
             return configuredModelName.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        if let firstModel = models.first {
+        if let firstModel = aiService.availableModels(for: provider).first {
             return firstModel
         }
 

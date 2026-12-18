@@ -22,7 +22,7 @@ enum VoiceInkRefineError: LocalizedError {
         case .modelNotDownloaded(let model):
             return String(localized: "\(model.displayName) is not downloaded.")
         case .removed:
-            return String(localized: "Local cleanup was removed. Choose another AI provider in this mode.")
+            return String(localized: "This mode's cleanup model is no longer available. Choose another model in this mode.")
         }
     }
 }
@@ -44,28 +44,32 @@ final class VoiceInkRefineService: ObservableObject {
     }
 
     static func service(named name: String?) -> VoiceInkRefineService? {
-        all.first { $0.modelName == name }
+        name.flatMap(VoiceInkRefineModel.init(rawValue:)).map(service(for:))
     }
 
     static var isAnyAvailableInModes: Bool {
         all.contains { $0.isAvailableInModes }
     }
 
-    static var availableModelNames: [String] {
-        all.filter(\.isAvailableInModes).map(\.modelName)
+    /// What a mode's model picker lists: the downloaded models plus the mode's own choice.
+    static func modelNames(selected: String, among services: [VoiceInkRefineService] = all) -> [String] {
+        let names = services.filter { $0.isAvailableInModes || $0.modelName == selected }.map(\.modelName)
+        return names.contains(selected) ? names : [selected] + names
     }
 
-    /// The first downloaded model in catalog order, or the provider's name, which is no model, when there is none.
-    static var defaultModelName: String {
-        all.first { $0.isAvailableInModes }?.modelName ?? AIProvider.voiceInkRefine.displayName
+    static func pickerTitle(for name: String, among services: [VoiceInkRefineService] = all) -> String {
+        services.contains { $0.modelName == name && !$0.isDownloaded }
+            ? String(format: String(localized: "%@ (not downloaded)"), name) : name
     }
 
-    /// The requested model when it is ready to use, otherwise the default.
-    static func resolvedModelName(_ requested: String?) -> String {
-        if let service = service(named: requested), service.isAvailableInModes {
-            return service.modelName
-        }
-        return defaultModelName
+    /// The first downloaded model in catalog order, or Mini when none is downloaded.
+    static var defaultModelName: String { resolvedModelName(nil) }
+
+    /// The requested name, even when missing or removed, so it fails by name instead of being swapped.
+    /// Only an empty name gets the default.
+    static func resolvedModelName(_ requested: String?, among services: [VoiceInkRefineService] = all) -> String {
+        if let requested, !requested.isEmpty { return requested }
+        return (services.first { $0.isAvailableInModes }?.model ?? .mini).rawValue
     }
 
     // One inference process serves every model; it reloads when the model folder changes.
@@ -123,8 +127,9 @@ final class VoiceInkRefineService: ObservableObject {
     private let stagingDirectory: URL
     private var downloadTask: Task<Void, Never>?
 
-    private init(
+    init(
         model: VoiceInkRefineModel,
+        modelsDirectory: URL = AppDirectories.downloads,
         architectureIsAppleSilicon: Bool = SystemArchitecture.isAppleSilicon,
         physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
     ) {
@@ -139,9 +144,9 @@ final class VoiceInkRefineService: ObservableObject {
             availability = .available
         }
 
-        modelRootDirectory = AppDirectories.downloads
+        modelRootDirectory = modelsDirectory
             .appendingPathComponent(model.folderName)
-        stagingDirectory = AppDirectories.downloads
+        stagingDirectory = modelsDirectory
             .appendingPathComponent("\(model.folderName)-download")
 
         refreshDownloadedState()
@@ -196,7 +201,10 @@ final class VoiceInkRefineService: ObservableObject {
         guard availability == .available else {
             throw VoiceInkRefineError.unavailable(model)
         }
-        guard isDownloaded, let snapshotURL else {
+        // isDownloaded is read at launch; the weights can be deleted in Finder after that.
+        guard isDownloaded, let snapshotURL,
+            FileManager.default.fileExists(atPath: snapshotURL.appendingPathComponent("model.safetensors").path)
+        else {
             throw VoiceInkRefineError.modelNotDownloaded(model)
         }
 
