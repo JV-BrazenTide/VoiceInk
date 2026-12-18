@@ -115,12 +115,9 @@ enum AIProvider: String, CaseIterable, Sendable {
         case .gemini:
             return [
                 "gemini-3.8-flash",
-                "gemini-3.7-flash",
                 "gemini-3.6-flash",
                 "gemini-3.5-flash-lite",
-                "gemini-3.5-flash",
                 "gemini-3.1-pro-preview",
-                "gemini-3.1-flash-lite",
                 "gemini-2.5-flash-lite",
             ]
         case .anthropic:
@@ -138,15 +135,10 @@ enum AIProvider: String, CaseIterable, Sendable {
                 "gpt-5.5",
                 "gpt-5.4",
                 "gpt-5.4-mini",
-                "gpt-5.4-nano",
-                "gpt-4.1",
-                "gpt-4.1-mini",
-                "gpt-4.1-nano",
             ]
         case .mistral:
             return [
                 "mistral-small-latest",
-                "mistral-medium-latest",
                 "mistral-large-4",
                 "mistral-large-latest",
             ]
@@ -710,13 +702,12 @@ class AIService: ObservableObject {
 
     func enhanceWithVoiceInkRefine(
         transcript: String,
-        vocabulary: RecordingVocabulary,
         modelName: String?
     ) async throws -> String {
         guard let service = VoiceInkRefineService.service(named: modelName) else {
             throw VoiceInkRefineError.removed
         }
-        return try await service.enhance(transcript: transcript, vocabulary: vocabulary)
+        return try await service.enhance(transcript: transcript)
     }
 
     func updateOllamaBaseURL(_ newURL: String) {
