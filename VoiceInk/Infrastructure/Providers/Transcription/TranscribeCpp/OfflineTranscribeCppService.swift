@@ -115,6 +115,11 @@ final class OfflineTranscribeCppService: TranscriptionService, @unchecked Sendab
             language: language,
             keepSpecialTags: false
         )
+        // Nano cuts longer audio into 35-second pieces; word timestamps make it report where.
+        let repairsCutPhrases = artifact.modelName == TranscribeCppModelCatalog.cohereTranscribe2Nano.modelName
+            && samples.count > 35 * 16_000
+        var mainOptions = options
+        if repairsCutPhrases { mainOptions.timestamps = .word }
         let maximumChunkSeconds = effectiveMaximumChunkSeconds(
             configuredMaximum: artifact.maximumChunkSeconds,
             capabilitiesMaximumMilliseconds: try nativeModel.capabilities.maxAudioMs
@@ -135,8 +140,10 @@ final class OfflineTranscribeCppService: TranscriptionService, @unchecked Sendab
         for chunk in chunks {
             try Task.checkCancellation()
             let session = try nativeModel.session()
-            let transcript = try await session.run(chunk, options: options)
-            let text = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let transcript = try await session.run(chunk, options: mainOptions)
+            let text = repairsCutPhrases
+                ? try await repairingCutPhrases(in: transcript, of: chunk, model: nativeModel, clipOptions: options)
+                : transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty {
                 chunkTranscripts.append((text: text, language: transcript.language ?? language))
             }
@@ -146,6 +153,33 @@ final class OfflineTranscribeCppService: TranscriptionService, @unchecked Sendab
             "\(transcribeCppModel.displayName, privacy: .public) completed in \(startedAt.duration(to: .now).formatted(.units(allowed: [.seconds], width: .narrow)), privacy: .public) for \(samples.count, privacy: .public) samples"
         )
         return joinedText(from: chunkTranscripts)
+    }
+
+    private func repairingCutPhrases(
+        in transcript: Transcript,
+        of samples: [Float],
+        model: Model,
+        clipOptions: RunOptions
+    ) async throws -> String {
+        let startedAt = ContinuousClock.now
+        let (text, joins) = try await CutPhraseRepair.repair(
+            transcript: transcript.text,
+            pieces: transcript.segments.map { .init(text: $0.text, startMs: $0.t0Ms, endMs: $0.t1Ms) }
+        ) { cutMs, secondsEachSide in
+            let cut = Int(cutMs) * 16
+            let reach = secondsEachSide * 16_000
+            let clip = Array(samples[Swift.max(0, cut - reach)..<Swift.min(samples.count, cut + reach)])
+            return try await model.session().run(clip, options: clipOptions).text
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let repairedTimes = joins.filter { $0.outcome == .repaired }
+            .map { String(format: "%.1f", Double($0.cutMs) / 1_000) }
+        let clipCount = joins.reduce(0) { $0 + $1.clipsRun }
+        let added = startedAt.duration(to: .now) / .seconds(1)
+        logger.notice(
+            "Cut phrases: \(joins.count, privacy: .public) joins, \(repairedTimes.count, privacy: .public) repaired at [\(repairedTimes.joined(separator: ", "), privacy: .public)] s, \(clipCount, privacy: .public) clips added \(added, format: .fixed(precision: 2), privacy: .public) s"
+        )
+        return text
     }
 
     /// Transcribes in-memory audio with word timings for live word-agreement streaming.
