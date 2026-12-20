@@ -34,7 +34,7 @@ struct TranscriptionOutputFilter {
         filteredText = filteredText.replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
         filteredText = filteredText.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        return SpokenDigits.convert(filteredText)
+        return YouKnowTag.convert(SpokenDigits.convert(filteredText))
     }
 }
 
