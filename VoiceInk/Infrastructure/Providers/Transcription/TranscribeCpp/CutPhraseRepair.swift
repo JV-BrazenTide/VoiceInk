@@ -1,6 +1,7 @@
 import Foundation
 
 /// Removes the false period and capital left where the model cut a long recording inside a phrase.
+/// Where the cut left no period, only the false capital goes.
 /// A frozen port of a rule tuned and tested offline: any doubt keeps the model's own text.
 /// Compares Unicode scalars, as the original does, so it never decides on grapheme clusters.
 enum CutPhraseRepair {
@@ -12,6 +13,7 @@ enum CutPhraseRepair {
 
     enum Outcome: String {
         case repaired
+        case lowercased
         case pieceBetween = "empty piece between"
         case notEligible = "not eligible"
         case failed
@@ -20,6 +22,8 @@ enum CutPhraseRepair {
         case ambiguous
         case comma
         case mark
+        case capital = "capital in clip"
+        case spelling = "spelled differently"
     }
 
     struct Join {
@@ -31,6 +35,8 @@ enum CutPhraseRepair {
     private typealias Scalars = [Unicode.Scalar]
 
     private static let contextWordCount = 3
+    /// One word, because the model often hears the words before a bare cut differently in a clip.
+    private static let wordCountBeforeBareCut = 1
     private static let clipSecondsEachSide = [8, 15]
     private static let finalMarks = ["...", "…", "."].map { Array($0.unicodeScalars) }
     private static let abbreviations: Set = ["etc", "inc", "mr", "mrs", "ms", "dr", "jr", "sr", "st", "vs"]
@@ -68,15 +74,21 @@ enum CutPhraseRepair {
                 joins.append(Join(cutMs: cutMs, clipsRun: 0, outcome: .pieceBetween))
                 continue
             }
-            guard right[0].isAlphanumeric, let left = withoutFinalMark(original[index]) else {
+            let left: Scalars
+            let goal: Outcome
+            if right[0].isAlphanumeric, let unmarked = withoutFinalMark(original[index]) {
+                (left, goal) = (unmarked, .repaired)
+            } else if mayHaveFalseCapital(original[index], right) {
+                (left, goal) = (original[index], .lowercased)
+            } else {
                 joins.append(Join(cutMs: cutMs, clipsRun: 0, outcome: .notEligible))
                 continue
             }
 
             var clipsRun = 0
-            var outcome = Outcome.repaired
+            var outcome = goal
             var clipRightWords: [Scalars] = []
-            for seconds in clipSecondsEachSide where outcome == .repaired {
+            for seconds in clipSecondsEachSide where outcome == goal {
                 try Task.checkCancellation()
                 clipsRun += 1
                 var clipText: String?
@@ -86,12 +98,12 @@ enum CutPhraseRepair {
                     // The engine reports a cancelled run with its own error.
                     if error is CancellationError || Task.isCancelled { throw CancellationError() }
                 }
-                let reading = read(clipText, left: left, right: right)
+                let reading = read(clipText, left: left, right: right, goal: goal)
                 outcome = reading.outcome
                 clipRightWords.append(reading.rightWord)
             }
 
-            if outcome == .repaired {
+            if outcome == goal {
                 // The previous join may have lowercased this piece's first letter.
                 repaired[index] = Array(repaired[index].prefix(1) + left.dropFirst())
                 repaired[index + 1] = lowercasedStart(of: right, clipRightWords: clipRightWords)
@@ -101,12 +113,13 @@ enum CutPhraseRepair {
         return (repaired.map(string).joined(separator: " "), joins)
     }
 
-    /// `.repaired` when the clip shows the join's words with only a space between them, or why it doesn't.
+    /// The goal when the clip supports it, or why it doesn't: `.repaired` needs the join's words with only
+    /// a space between them, `.lowercased` allows a comma too but needs the right word in lowercase.
     private static func read(
-        _ clip: String?, left: Scalars, right: Scalars
+        _ clip: String?, left: Scalars, right: Scalars, goal: Outcome
     ) -> (outcome: Outcome, rightWord: Scalars) {
         guard let clip, !clip.isEmpty else { return (.failed, []) }
-        let before = words(left).suffix(contextWordCount).map(key)
+        let before = words(left).suffix(goal == .lowercased ? wordCountBeforeBareCut : contextWordCount).map(key)
         let after = words(right).prefix(contextWordCount).map(key)
         guard !before.isEmpty, !after.isEmpty else { return (.noWords, []) }
 
@@ -120,10 +133,22 @@ enum CutPhraseRepair {
         let rightWord = clipWords[match + before.count]
         let clipTail = parts(clipWords[match + before.count - 1]).tail
         let clipHead = parts(rightWord).head
+        if goal == .lowercased {
+            guard clipTail.isEmpty || clipTail == [","], clipHead.isEmpty else { return (.mark, rightWord) }
+            let clipCore = parts(rightWord).core
+            if clipCore == lowercasingFirst(parts(words(right)[0]).core) { return (.lowercased, rightWord) }
+            return (clipCore[0].properties.isUppercase ? .capital : .spelling, rightWord)
+        }
         let tail = parts(tokens(left).last ?? []).tail
         guard clipHead == parts(words(right)[0]).head else { return (.mark, rightWord) }
         if clipTail == tail { return (.repaired, rightWord) }
         return (clipTail == tail + [","] ? .comma : .mark, rightWord)
+    }
+
+    /// A cut with no mark or a comma before it, and a capital after it that isn't "I" or its contractions.
+    private static func mayHaveFalseCapital(_ left: Scalars, _ right: Scalars) -> Bool {
+        guard let last = left.last, last.isAlphanumeric || last == "," else { return false }
+        return right[0].properties.generalCategory == .uppercaseLetter && !firstPerson.contains(key(words(right)[0]))
     }
 
     /// The text without its final period or ellipsis, or nil when the join is not eligible.
@@ -154,7 +179,11 @@ enum CutPhraseRepair {
                 return clipCore.first?.properties.isLowercase == true && clipCore.dropFirst() == core.dropFirst()
             })
         else { return text }
-        return Array(text[0].properties.lowercaseMapping.unicodeScalars) + text.dropFirst()
+        return lowercasingFirst(text)
+    }
+
+    private static func lowercasingFirst(_ text: Scalars) -> Scalars {
+        Array(text[0].properties.lowercaseMapping.unicodeScalars) + text.dropFirst()
     }
 
     private static func tokens(_ text: Scalars) -> [Scalars] {

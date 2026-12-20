@@ -172,12 +172,15 @@ final class OfflineTranscribeCppService: TranscriptionService, @unchecked Sendab
             return try await model.session().run(clip, options: clipOptions).text
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let repairedTimes = joins.filter { $0.outcome == .repaired }
-            .map { String(format: "%.1f", Double($0.cutMs) / 1_000) }
+        let times = { (outcome: CutPhraseRepair.Outcome) in
+            joins.filter { $0.outcome == outcome }.map { String(format: "%.1f", Double($0.cutMs) / 1_000) }
+        }
+        let repairedTimes = times(.repaired)
+        let lowercasedTimes = times(.lowercased)
         let clipCount = joins.reduce(0) { $0 + $1.clipsRun }
         let added = startedAt.duration(to: .now) / .seconds(1)
         logger.notice(
-            "Cut phrases: \(joins.count, privacy: .public) joins, \(repairedTimes.count, privacy: .public) repaired at [\(repairedTimes.joined(separator: ", "), privacy: .public)] s, \(clipCount, privacy: .public) clips added \(added, format: .fixed(precision: 2), privacy: .public) s"
+            "Cut phrases: \(joins.count, privacy: .public) joins, \(repairedTimes.count, privacy: .public) repaired at [\(repairedTimes.joined(separator: ", "), privacy: .public)] s, \(lowercasedTimes.count, privacy: .public) capitals lowercased at [\(lowercasedTimes.joined(separator: ", "), privacy: .public)] s, \(clipCount, privacy: .public) clips added \(added, format: .fixed(precision: 2), privacy: .public) s"
         )
         return text
     }
