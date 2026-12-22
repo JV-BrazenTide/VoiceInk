@@ -328,6 +328,8 @@ struct LocalModelDetailPanel: View {
 
             Text("Engine")
                 .font(.callout.weight(.medium))
+                .lineLimit(1)
+                .fixedSize()
 
             InfoTip(engineTip(for: model))
                 .padding(.leading, -6)
@@ -339,7 +341,7 @@ struct LocalModelDetailPanel: View {
                 set: { manager.selectEngine($0, for: model) }
             )) {
                 ForEach(CohereEngine.allCases) { engine in
-                    Text(verbatim: engineTitle(engine, for: model)).tag(engine)
+                    Text(verbatim: engineTitle(engine)).tag(engine)
                 }
             }
             .pickerStyle(.menu)
@@ -352,23 +354,17 @@ struct LocalModelDetailPanel: View {
     }
 
     private func engineTip(for model: TranscribeCppModel) -> LocalizedStringKey {
-        guard let speed = CohereMetalModelCatalog.measuredSpeed(for: model.name) else {
-            return "cohere-metal runs on your Mac's GPU and is recommended on Apple Silicon for faster transcription."
-        }
-        return "cohere-metal runs on your Mac's GPU and is recommended on Apple Silicon for faster transcription. On an M2 Pro, \(model.displayName) transcribes \(speed.gpu)× faster than real time with cohere-metal, and \(speed.standard)× with transcribe.cpp."
-    }
-
-    private func engineTitle(_ engine: CohereEngine, for model: TranscribeCppModel) -> String {
         // CutPhraseRepair runs only for Nano on transcribe.cpp.
         if model.name == TranscribeCppModelCatalog.cohereTranscribe2Nano.modelName {
-            switch engine {
-            case .gpu: return "cohere-metal (GPU, no phrase fix)"
-            case .standard: return "transcribe.cpp (fixes broken phrases)"
-            }
+            return "New is cohere-metal, which runs on your Mac's GPU. Original is transcribe.cpp, which also fixes broken phrases in dictations over 35 seconds."
         }
-        return switch engine {
-        case .gpu: String(localized: "cohere-metal (GPU)")
-        case .standard: family.engineName
+        return "New is cohere-metal, which runs on your Mac's GPU. Original is transcribe.cpp."
+    }
+
+    private func engineTitle(_ engine: CohereEngine) -> String {
+        switch engine {
+        case .gpu: "New"
+        case .standard: "Original"
         }
     }
 
