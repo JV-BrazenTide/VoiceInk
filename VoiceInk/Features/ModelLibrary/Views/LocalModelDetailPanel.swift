@@ -339,7 +339,7 @@ struct LocalModelDetailPanel: View {
                 set: { manager.selectEngine($0, for: model) }
             )) {
                 ForEach(CohereEngine.allCases) { engine in
-                    Text(verbatim: engineTitle(engine)).tag(engine)
+                    Text(verbatim: engineTitle(engine, for: model)).tag(engine)
                 }
             }
             .pickerStyle(.menu)
@@ -358,8 +358,15 @@ struct LocalModelDetailPanel: View {
         return "cohere-metal runs on your Mac's GPU and is recommended on Apple Silicon for faster transcription. On an M2 Pro, \(model.displayName) transcribes \(speed.gpu)× faster than real time with cohere-metal, and \(speed.standard)× with transcribe.cpp."
     }
 
-    private func engineTitle(_ engine: CohereEngine) -> String {
-        switch engine {
+    private func engineTitle(_ engine: CohereEngine, for model: TranscribeCppModel) -> String {
+        // CutPhraseRepair runs only for Nano on transcribe.cpp.
+        if model.name == TranscribeCppModelCatalog.cohereTranscribe2Nano.modelName {
+            switch engine {
+            case .gpu: return "cohere-metal (GPU, no phrase fix)"
+            case .standard: return "transcribe.cpp (fixes broken phrases)"
+            }
+        }
+        return switch engine {
         case .gpu: String(localized: "cohere-metal (GPU)")
         case .standard: family.engineName
         }

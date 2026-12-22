@@ -66,7 +66,7 @@ final class CohereMetalTranscriptionService: @unchecked Sendable {
         defer { release() }
         await endRecording()
         let startedAt = ContinuousClock.now
-        let transcript = try await transcriber.transcribe(samples, mode: .clean, language: language, timestamps: false)
+        let transcript = try await transcriber.transcribe(samples, mode: .verbatim, language: language, timestamps: false)
         logger.notice(
             "\(bundle.modelName, privacy: .public) on GPU: \(samples.count, privacy: .public) samples in \(startedAt.duration(to: .now).formatted(.units(allowed: [.milliseconds], width: .narrow)), privacy: .public)"
         )
@@ -79,7 +79,7 @@ final class CohereMetalTranscriptionService: @unchecked Sendable {
         defer { release() }
         // Chinese and Japanese are timed by token, which cohere-metal doesn't do yet.
         let timed = language != "zh" && language != "ja"
-        let transcript = try await transcriber.transcribe(samples, mode: .clean, language: language, timestamps: timed)
+        let transcript = try await transcriber.transcribe(samples, mode: .verbatim, language: language, timestamps: timed)
         let words = transcript.words.compactMap { word -> TimedWord? in
             let text = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return nil }
