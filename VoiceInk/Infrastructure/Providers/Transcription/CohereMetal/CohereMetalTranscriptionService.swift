@@ -66,11 +66,18 @@ final class CohereMetalTranscriptionService: @unchecked Sendable {
         defer { release() }
         await endRecording()
         let startedAt = ContinuousClock.now
-        let transcript = try await transcriber.transcribe(samples, mode: .verbatim, language: language, timestamps: false)
+        let run = { (audio: [Float]) in
+            try await transcriber.transcribe(audio, mode: .verbatim, language: language, timestamps: false).text
+        }
+        let repairsCutPhrases = bundle.modelName == CohereMetalModelCatalog.cohereTranscribe2Nano.modelName
+            && samples.count > CohereMetalPieces.maximumCount
+        let text = repairsCutPhrases
+            ? try await CohereMetalPieces.transcribe(samples, language: language, logger: logger, run: run)
+            : try await run(samples)
         logger.notice(
             "\(bundle.modelName, privacy: .public) on GPU: \(samples.count, privacy: .public) samples in \(startedAt.duration(to: .now).formatted(.units(allowed: [.milliseconds], width: .narrow)), privacy: .public)"
         )
-        return transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Transcribes with word timings for live word-agreement streaming.

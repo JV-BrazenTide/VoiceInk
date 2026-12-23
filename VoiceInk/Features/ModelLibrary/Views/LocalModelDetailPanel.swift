@@ -373,9 +373,9 @@ struct LocalModelDetailPanel: View {
     }
 
     private func engineTip(for model: TranscribeCppModel) -> LocalizedStringKey {
-        // CutPhraseRepair runs only for Nano on transcribe.cpp.
+        // CutPhraseRepair runs only for Nano, on both engines.
         if model.name == TranscribeCppModelCatalog.cohereTranscribe2Nano.modelName {
-            return "New is cohere-metal, which runs on your Mac's GPU. Original is transcribe.cpp, which also fixes broken phrases in dictations over 35 seconds."
+            return "New is cohere-metal, which runs on your Mac's GPU. Original is transcribe.cpp. Both fix broken phrases in dictations over 35 seconds."
         }
         return "New is cohere-metal, which runs on your Mac's GPU. Original is transcribe.cpp."
     }

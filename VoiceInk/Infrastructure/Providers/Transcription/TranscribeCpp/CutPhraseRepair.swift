@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Removes the false period and capital left where the model cut a long recording inside a phrase.
 /// Where the cut left no period, only the false capital goes.
@@ -111,6 +112,36 @@ enum CutPhraseRepair {
             joins.append(Join(cutMs: cutMs, clipsRun: clipsRun, outcome: outcome))
         }
         return (repaired.map(string).joined(separator: " "), joins)
+    }
+
+    /// Repairs a 16 kHz recording with clips cut from its samples, and logs one line without transcript text.
+    static func repair(
+        transcript: String,
+        pieces: [Piece],
+        samples: [Float],
+        logger: Logger,
+        transcribeClip: ([Float]) async throws -> String
+    ) async throws -> String {
+        let startedAt = ContinuousClock.now
+        let (text, joins) = try await repair(transcript: transcript, pieces: pieces) { cutMs, secondsEachSide in
+            let cut = Int(cutMs) * 16
+            let reach = secondsEachSide * 16_000
+            let clip = Array(samples[max(0, cut - reach)..<min(samples.count, cut + reach)])
+            return try await transcribeClip(clip).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let line = logLine(joins: joins, addedSeconds: startedAt.duration(to: .now) / .seconds(1))
+        logger.notice("\(line, privacy: .public)")
+        return text
+    }
+
+    static func logLine(joins: [Join], addedSeconds: Double) -> String {
+        let times = { (outcome: Outcome) in
+            joins.filter { $0.outcome == outcome }.map { String(format: "%.1f", Double($0.cutMs) / 1_000) }
+        }
+        let repairedTimes = times(.repaired)
+        let lowercasedTimes = times(.lowercased)
+        let clipCount = joins.reduce(0) { $0 + $1.clipsRun }
+        return "Cut phrases: \(joins.count) joins, \(repairedTimes.count) repaired at [\(repairedTimes.joined(separator: ", "))] s, \(lowercasedTimes.count) capitals lowercased at [\(lowercasedTimes.joined(separator: ", "))] s, \(clipCount) clips added \(String(format: "%.2f", addedSeconds)) s"
     }
 
     /// The goal when the clip supports it, or why it doesn't: `.repaired` needs the join's words with only

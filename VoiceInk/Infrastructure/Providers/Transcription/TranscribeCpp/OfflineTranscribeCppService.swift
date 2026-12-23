@@ -161,28 +161,14 @@ final class OfflineTranscribeCppService: TranscriptionService, @unchecked Sendab
         model: Model,
         clipOptions: RunOptions
     ) async throws -> String {
-        let startedAt = ContinuousClock.now
-        let (text, joins) = try await CutPhraseRepair.repair(
+        try await CutPhraseRepair.repair(
             transcript: transcript.text,
-            pieces: transcript.segments.map { .init(text: $0.text, startMs: $0.t0Ms, endMs: $0.t1Ms) }
-        ) { cutMs, secondsEachSide in
-            let cut = Int(cutMs) * 16
-            let reach = secondsEachSide * 16_000
-            let clip = Array(samples[Swift.max(0, cut - reach)..<Swift.min(samples.count, cut + reach)])
-            return try await model.session().run(clip, options: clipOptions).text
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            pieces: transcript.segments.map { .init(text: $0.text, startMs: $0.t0Ms, endMs: $0.t1Ms) },
+            samples: samples,
+            logger: logger
+        ) { clip in
+            try await model.session().run(clip, options: clipOptions).text
         }
-        let times = { (outcome: CutPhraseRepair.Outcome) in
-            joins.filter { $0.outcome == outcome }.map { String(format: "%.1f", Double($0.cutMs) / 1_000) }
-        }
-        let repairedTimes = times(.repaired)
-        let lowercasedTimes = times(.lowercased)
-        let clipCount = joins.reduce(0) { $0 + $1.clipsRun }
-        let added = startedAt.duration(to: .now) / .seconds(1)
-        logger.notice(
-            "Cut phrases: \(joins.count, privacy: .public) joins, \(repairedTimes.count, privacy: .public) repaired at [\(repairedTimes.joined(separator: ", "), privacy: .public)] s, \(lowercasedTimes.count, privacy: .public) capitals lowercased at [\(lowercasedTimes.joined(separator: ", "), privacy: .public)] s, \(clipCount, privacy: .public) clips added \(added, format: .fixed(precision: 2), privacy: .public) s"
-        )
-        return text
     }
 
     /// Transcribes in-memory audio with word timings for live word-agreement streaming.
