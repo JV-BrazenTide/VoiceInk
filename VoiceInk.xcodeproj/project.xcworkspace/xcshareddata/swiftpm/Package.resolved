@@ -6,7 +6,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Beingpax/cohere-metal",
       "state" : {
-        "revision" : "c5268d09677365681505fe7d9c9167e6d38d8045"
+        "revision" : "706fa3e72c6578f404e42d75be5ab2d81afc54c3"
       }
     },
     {
@@ -24,7 +24,7 @@
       "location" : "https://github.com/FluidInference/FluidAudio",
       "state" : {
         "branch" : "main",
-        "revision" : "5be40c5efd544dfa8dcc6feea22c8068e5a10763"
+        "revision" : "7e73ea3099706a21cf06e478c4440d1e9cdd0830"
       }
     },
     {
@@ -32,7 +32,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Beingpax/LLMkit.git",
       "state" : {
-        "revision" : "4d71bc81653eb9e5e0f76979a18fb803d2f4d202"
+        "revision" : "b32853f05a53a997b480693df8e93ee80b110b0b"
       }
     },
     {
