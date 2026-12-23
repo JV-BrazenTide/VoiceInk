@@ -72,6 +72,31 @@ final class VoiceInkRefineModelTests: XCTestCase {
             "VoiceInk Refine V1 (not downloaded)")
         XCTAssertEqual(
             VoiceInkRefineService.modelNames(selected: "S1-mini", among: onlyMini), ["S1-mini", offeredNames[0]])
+        XCTAssertEqual(VoiceInkRefineService.pickerTitle(for: "S1-mini", among: onlyMini), "S1-mini")
+    }
+
+    func testPickerListsOnlyDownloadedModelsForAModeOnAnotherProvider() throws {
+        for downloaded: [VoiceInkRefineModel] in [[], [.mini], [.v1], [.mini, .v1]] {
+            XCTAssertEqual(
+                VoiceInkRefineService.modelNames(selected: nil, among: try services(downloaded: downloaded)),
+                downloaded.map(\.rawValue))
+        }
+    }
+
+    func testOpeningAndSavingAModeKeepsItsProviderAndModel() {
+        let choices: [(String, String?)] =
+            (offeredNames + removedNames).map { (AIProvider.voiceInkRefine.rawValue, $0) }
+            + [(AIProvider.cerebras.rawValue, "a-model-no-longer-listed"), (AIProvider.localCLI.rawValue, nil)]
+        for (provider, model) in choices {
+            let mode = ModeConfig(
+                name: "kept", isAIEnhancementEnabled: true, selectedAIProvider: provider, selectedAIModel: model)
+            var draft = ModeConfigDraft(mode: .edit(mode), modeManager: .shared)
+            draft.ensurePromptSelection(firstPromptId: UUID())
+            draft.applyOutputRules(canRespond: false)
+            let saved = draft.makeConfig(mode: .edit(mode))
+            XCTAssertEqual(saved.selectedAIProvider, provider)
+            XCTAssertEqual(saved.selectedAIModel, model)
+        }
     }
 
     func testMissingModelFailsByName() async throws {
